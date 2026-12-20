@@ -102,8 +102,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--mlx-hf-repo",
         default=None,
         help=(
-            "Hugging Face repo with pre-converted MLX fp16 weights (e.g. 'user/DeFormer-MLX'). "
-            "Overrides DEFORMER_MLX_HF_REPO; default is DEFAULT_MLX_HF_REPO in checkpoints.py."
+            "Hugging Face repo with pre-converted MLX fp16 weights "
+            "(default: jasperketon3/DeFormer-MLX). Overrides DEFORMER_MLX_HF_REPO; "
+            "default is DEFAULT_MLX_HF_REPO in checkpoints.py."
         ),
     )
     parser.add_argument(
@@ -289,9 +290,11 @@ def _run_separation(
 ) -> None:
     hf_repo = get_mlx_hf_repo(getattr(args, "mlx_hf_repo", None))
     direct_files = None
+    direct_attempted = False
     if hf_repo and _uses_direct_mlx(args) and mlx_direct_applies(
         args.model, dtype=args.dtype, ckpt=args.ckpt, repo=hf_repo
     ):
+        direct_attempted = True
         if emitter is not None and mlx_direct_needs_download(
             model=args.model, dtype=args.dtype, ckpt=args.ckpt, repo=hf_repo
         ):
@@ -302,6 +305,12 @@ def _run_separation(
         direct_files = resolve_mlx_direct_checkpoint(
             model=args.model, dtype=args.dtype, ckpt=args.ckpt, repo=hf_repo
         )
+        if direct_files is None and emitter is None:
+            sys.stderr.write(
+                "[deformer-stems] Direct MLX weights unavailable; falling back to "
+                "facebook/DeFormer .pt checkpoint.\n"
+            )
+            sys.stderr.flush()
 
     if direct_files is not None:
         ckpt_path = direct_files.weights_path

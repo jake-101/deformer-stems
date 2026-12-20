@@ -29,13 +29,16 @@ CACHE_DIR_ENV = "DEFORMER_STEMS_CACHE_DIR"
 # Direct pre-converted MLX weights on Hugging Face (zero-PyTorch fast path)
 # ---------------------------------------------------------------------------
 
-# Single place to drop in the published MLX weights repo once created, e.g.
-# `DEFAULT_MLX_HF_REPO = "yourusername/DeFormer-MLX"`. Overridable at runtime
+# Built-in published MLX weights repo on Hugging Face. Overridable at runtime
 # with the `DEFORMER_MLX_HF_REPO` environment variable or `--mlx-hf-repo`.
-DEFAULT_MLX_HF_REPO: str | None = None
+DEFAULT_MLX_HF_REPO: str | None = "jasperketon3/DeFormer-MLX"
 MLX_HF_REPO_ENV = "DEFORMER_MLX_HF_REPO"
 MLX_HF_DIRECT_PRESETS: tuple[str, ...] = ("s", "m")
 MLX_HF_DIRECT_DTYPES: tuple[str, ...] = ("auto", "fp16")
+
+
+class MLXBundleUnavailableError(RuntimeError):
+    """Raised when a direct Hugging Face MLX bundle file cannot be downloaded."""
 
 
 @dataclass(frozen=True)
@@ -133,12 +136,14 @@ def _ensure_mlx_file(
 ) -> Path:
     if dest.is_file() and dest.stat().st_size > 0:
         return dest
-    if downloader is not None:
-        return downloader(url, dest)
     try:
+        if downloader is not None:
+            return downloader(url, dest)
         return download_file_atomic(url, dest, progress_callback=_stderr_progress(filename))
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Failed to download MLX weights from {url}: {exc}") from exc
+    except MLXBundleUnavailableError:
+        raise
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        raise MLXBundleUnavailableError(f"MLX weights unavailable at {url}: {exc}") from exc
 
 
 def resolve_mlx_direct_checkpoint(
@@ -152,8 +157,9 @@ def resolve_mlx_direct_checkpoint(
     """Resolve/download `(fp16 .safetensors + .config.json)` from a MLX HF repo.
 
     Returns ``None`` when this request must use the existing `facebook/DeFormer`
-    `.pt` + local MLX conversion path (repo unset, preset `paper*`, explicit
-    `--ckpt`, or a non-fp16 dtype such as `fp32`/`bf16`).
+    `.pt` + local MLX conversion path: repo unset, preset `paper*`, explicit
+    `--ckpt`, a non-fp16 dtype such as `fp32`/`bf16`, or when a remote MLX file
+    is missing/unavailable (network/404 errors fall back transparently).
     """
     if not mlx_direct_applies(model, dtype=dtype, ckpt=ckpt, repo=repo):
         return None
@@ -161,18 +167,21 @@ def resolve_mlx_direct_checkpoint(
     assert resolved_repo is not None
     weights_name, config_name = mlx_hf_filenames(model)
     weights_path, config_path = mlx_direct_cache_paths(model, cache_dir=cache_dir)
-    _ensure_mlx_file(
-        mlx_hf_url(resolved_repo, weights_name),
-        weights_path,
-        downloader,
-        weights_name,
-    )
-    _ensure_mlx_file(
-        mlx_hf_url(resolved_repo, config_name),
-        config_path,
-        downloader,
-        config_name,
-    )
+    try:
+        _ensure_mlx_file(
+            mlx_hf_url(resolved_repo, weights_name),
+            weights_path,
+            downloader,
+            weights_name,
+        )
+        _ensure_mlx_file(
+            mlx_hf_url(resolved_repo, config_name),
+            config_path,
+            downloader,
+            config_name,
+        )
+    except MLXBundleUnavailableError:
+        return None
     return MLXBundleFiles(
         preset=model,
         repo=resolved_repo,

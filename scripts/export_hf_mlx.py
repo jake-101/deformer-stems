@@ -202,24 +202,25 @@ Also included:
 
 ## Quick usage
 
-Install or clone `deformer-stems` on Apple Silicon, then point the
-`deformer-stems` CLI at this repo:
+Install or clone `deformer-stems` on Apple Silicon, then separate audio — the
+CLI defaults to this repository (`jasperketon3/DeFormer-MLX`) for direct MLX
+fp16 downloads:
 
 ```bash
-# Configure the MLX Hugging Face repo
-export DEFORMER_MLX_HF_REPO="<your-username>/DeFormer-MLX"
-
 # DeFormer-S MLX fp16 (fast, ~{s_mb:.0f} MB download)
 deformer-stems song.mp3 --model s --backend mlx --dtype fp16 --overlap 0.25
 
 # DeFormer-M MLX fp16 (high quality, ~{m_mb:.0f} MB download)
 deformer-stems song.mp3 --model m --backend mlx --dtype fp16
+
+# Optional override if pointing at a mirror/other repo
+export DEFORMER_MLX_HF_REPO="jasperketon3/DeFormer-MLX"
 ```
 
 The CLI downloads `<preset>_fp16.safetensors` and `<preset>.config.json` directly
 into `~/.cache/deformer-stems/mlx/` with atomic `.part` downloads, then loads them
 with MLX without importing or running PyTorch. Requests for `fp32`, `bf16`, the
-`paper` presets, or an unset MLX repo fall back to the official
+`paper` presets, or a missing/unavailable direct file fall back to the official
 `facebook/DeFormer` `.pt` checkpoints and local conversion.
 
 To load the weights directly from Python with MLX:

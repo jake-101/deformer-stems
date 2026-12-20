@@ -52,13 +52,16 @@ def test_mlx_hf_filenames_repo_resolution_and_urls(monkeypatch):
     )
 
     monkeypatch.delenv(MLX_HF_REPO_ENV, raising=False)
-    assert DEFAULT_MLX_HF_REPO is None
-    assert get_mlx_hf_repo() is None
+    assert DEFAULT_MLX_HF_REPO == "jasperketon3/DeFormer-MLX"
+    assert get_mlx_hf_repo() == "jasperketon3/DeFormer-MLX"
     monkeypatch.setenv(MLX_HF_REPO_ENV, " jake/DeFormer-MLX ")
     assert get_mlx_hf_repo() == "jake/DeFormer-MLX"
     assert get_mlx_hf_repo("other/DeFormer-MLX") == "other/DeFormer-MLX"
     assert get_mlx_hf_repo("https://huggingface.co/jake/DeFormer-MLX/") == "jake/DeFormer-MLX"
+    # Blank env falls back to the built-in default.
     monkeypatch.setenv(MLX_HF_REPO_ENV, "   ")
+    assert get_mlx_hf_repo() == "jasperketon3/DeFormer-MLX"
+    monkeypatch.setattr("deformer_stems.checkpoints.DEFAULT_MLX_HF_REPO", None)
     assert get_mlx_hf_repo() is None
 
 
@@ -123,6 +126,7 @@ def test_resolve_mlx_direct_downloads_fp16_safetensors_and_config(tmp_path):
 
 def test_direct_mlx_falls_back_to_facebook_deformer_pt_when_unset_or_fp32(tmp_path, monkeypatch):
     monkeypatch.delenv(MLX_HF_REPO_ENV, raising=False)
+    monkeypatch.setattr("deformer_stems.checkpoints.DEFAULT_MLX_HF_REPO", None)
     assert (
         resolve_mlx_direct_checkpoint(
             model="s", dtype="fp16", repo=None, cache_dir=tmp_path
@@ -173,6 +177,98 @@ def test_direct_mlx_falls_back_to_facebook_deformer_pt_when_unset_or_fp32(tmp_pa
     resolved = resolve_checkpoint(model="s", cache_dir=tmp_path, downloader=fake_downloader)
     assert resolved == tmp_path / "deformer_s.pt"
     assert seen == [f"{HF_BASE_URL}/deformer_s.pt"]
+
+
+def test_direct_mlx_missing_file_falls_back_to_facebook_deformer_pt(tmp_path):
+    import urllib.error
+
+    def not_found(url: str, dest: Path) -> Path:
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    files = resolve_mlx_direct_checkpoint(
+        model="s",
+        dtype="fp16",
+        repo="jasperketon3/DeFormer-MLX",
+        cache_dir=tmp_path,
+        downloader=not_found,
+    )
+    assert files is None
+    assert not (tmp_path / "mlx").exists()
+
+
+def test_cli_falls_back_to_pt_when_hf_mlx_file_is_unavailable(tmp_path, monkeypatch, capsys):
+    import urllib.error
+    import wave
+
+    import torch
+
+    from deformer_stems.cli import main
+    from deformer_stems.separator import SeparationResult
+
+    src = tmp_path / "demo.wav"
+    with wave.open(str(src), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b"\x00\x00\x00\x00" * 64)
+
+    monkeypatch.delenv(MLX_HF_REPO_ENV, raising=False)
+    monkeypatch.setattr(
+        "deformer_stems.checkpoints.get_cache_dir", lambda: tmp_path / "cache"
+    )
+    seen: dict[str, object] = {}
+
+    class _FakeSep:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        def separate(self, wav, sr, stems=None, progress_callback=None):
+            return SeparationResult(
+                stems={"drums": torch.zeros((2, wav.shape[-1]), dtype=torch.float32)},
+                device_used="mlx-gpu",
+                fell_back_to_cpu=False,
+                elapsed_seconds=0.01,
+                backend_used="mlx",
+                dtype_used="float16",
+            )
+
+    pt_path = tmp_path / "deformer_s.pt"
+    with (
+        mock.patch(
+            "urllib.request.urlopen",
+            side_effect=urllib.error.HTTPError(
+                "https://huggingface.co/jasperketon3/DeFormer-MLX/resolve/main/"
+                "deformer_s_fp16.safetensors",
+                404,
+                "Not Found",
+                {},
+                None,
+            ),
+        ),
+        mock.patch(
+            "deformer_stems.cli.resolve_checkpoint", return_value=pt_path
+        ) as mock_pt,
+        mock.patch("deformer_stems.cli.ManagedSeparator", _FakeSep),
+    ):
+        rc = main(
+            [
+                str(src),
+                "--model",
+                "s",
+                "--backend",
+                "mlx",
+                "--dtype",
+                "fp16",
+                "--stems",
+                "drums",
+            ]
+        )
+
+    assert rc == 0
+    mock_pt.assert_called_once_with(model="s", ckpt=None)
+    assert seen["checkpoint_path"] == pt_path
+    assert "mlx_config_path" not in seen
+    assert "falling back to facebook/DeFormer" in capsys.readouterr().err
 
 
 def test_mlx_model_has_no_top_level_torch_import():
@@ -319,6 +415,7 @@ def test_export_bundle_matches_source_configs_and_model_card_header(tmp_path):
         "2612.27220",
         "NHWC",
         "M5 Max",
+        "jasperketon3/DeFormer-MLX",
     ):
         assert needle in readme
 

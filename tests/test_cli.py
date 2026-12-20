@@ -12,6 +12,13 @@ import pytest
 import torch
 
 from deformer_stems.audio import write_audio
+
+
+@pytest.fixture(autouse=True)
+def _isolate_default_mlx_hf_repo(monkeypatch):
+    """Existing CLI tests mock the .pt flow; disable the built-in HF default here."""
+    monkeypatch.setattr("deformer_stems.checkpoints.DEFAULT_MLX_HF_REPO", None)
+    monkeypatch.delenv("DEFORMER_MLX_HF_REPO", raising=False)
 from deformer_stems.cli import (
     CancelledError,
     JsonProgressEmitter,
@@ -406,6 +413,7 @@ class SlowSeparator:
         return SeparationResult(stems={}, device_used="cpu", fell_back_to_cpu=False, elapsed_seconds=0.0)
 
 with (
+    mock.patch("deformer_stems.checkpoints.DEFAULT_MLX_HF_REPO", None),
     mock.patch("deformer_stems.cli.checkpoint_needs_download", return_value=False),
     mock.patch("deformer_stems.cli.resolve_checkpoint", return_value=Path("fake.pt")),
     mock.patch("deformer_stems.cli.ManagedSeparator", SlowSeparator),
