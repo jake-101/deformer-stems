@@ -9,7 +9,24 @@ from unittest import mock
 import pytest
 import torch
 
-from deformer_stems.separator import ManagedSeparator, select_device, validate_finite_stems
+from deformer_stems.separator import (
+    ManagedSeparator,
+    select_backend,
+    select_device,
+    validate_finite_stems,
+)
+
+
+def test_select_backend_modes():
+    with mock.patch("deformer_stems.separator.mlx_is_available", return_value=True):
+        assert select_backend("auto", "auto") == "mlx"
+        assert select_backend("auto", "cpu") == "torch"
+        assert select_backend("auto", "mps") == "torch"
+        assert select_backend("mlx", "cpu") == "mlx"
+        assert select_backend("torch", "auto") == "torch"
+
+    with mock.patch("deformer_stems.separator.mlx_is_available", return_value=False):
+        assert select_backend("auto", "auto") == "torch"
 
 
 def test_select_device_modes():
@@ -67,7 +84,7 @@ def test_managed_separator_falls_back_to_cpu_on_non_finite_mps(tmp_path):
         mock.patch("deformer_stems.separator.load_model", side_effect=lambda p, device: _FakeModel(device)),
         mock.patch("deformer_stems.separator.ProgressSeparator", _FakeProgressSeparator),
     ):
-        managed = ManagedSeparator(ckpt, requested_device="auto", verbose=False)
+        managed = ManagedSeparator(ckpt, requested_device="auto", requested_backend="torch", verbose=False)
         assert managed.device_used == "mps"
 
         res = managed.separate(torch.zeros(2, 16), 44100, stems=["drums"])

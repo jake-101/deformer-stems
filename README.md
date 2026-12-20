@@ -1,18 +1,18 @@
 # deformer-stems
 
-Local CLI tool for running Meta FAIR's [DeFormer](https://github.com/facebookresearch/DeFormer) 12-stem music source separation model on Apple Silicon macOS (and CPU).
+Local CLI tool for running Meta FAIR's [DeFormer](https://github.com/facebookresearch/DeFormer) 12-stem music source separation model on Apple Silicon macOS with a native **Apple MLX** backend (and PyTorch MPS/CPU fallback).
 
 ## Features
 
+- **Native Apple MLX backend (`--backend auto|mlx|torch`)**: Full channels-last (`NHWC`/`NLC`) MLX port of DeFormer with exact 2-axis FIS-RoPE, `mx.fast.scaled_dot_product_attention`, slot-chunked decoding to bound unified memory, and atomic `.safetensors` + JSON weight caching in `~/.cache/deformer-stems/mlx/` for ~20–40ms startup on repeat runs.
 - **12 instrument stems**: `drums`, `bass`, `vocals`, `piano`, `ac_guitar`, `e_guitar`, `wind`, `pitched_perc`, `keys`, `sitar`, `sfx`, `strings`.
 - **Automatic checkpoint caching**: Downloads official checkpoints from `huggingface.co/facebook/DeFormer` into `~/.cache/deformer-stems/` using atomic `.part` files so interrupted downloads never corrupt the cache.
 - **Broad audio I/O**: Reads `.wav`, `.flac`, `.mp3`, `.m4a`, `.aiff`, `.ogg`, etc. (falling back transparently to `ffmpeg` whenever `soundfile` cannot decode a container) and writes `.wav` (32-bit float), `.flac` (24-bit PCM), or `.mp3` (320 kbps via `ffmpeg`).
-- **Apple Silicon (MPS) support with automatic CPU fallback**: `--device auto` selects `mps` when available and automatically falls back to `cpu` if MPS fails or produces non-finite (`NaN`/`Inf`) samples.
 - **Per-stem level metering**: Prints a concise RMS / peak dBFS summary table after separation, with optional `--skip-silent` / `--silence-db` filtering.
 
 ## Requirements
 
-- macOS on Apple Silicon (or any CPU host)
+- macOS on Apple Silicon (recommended, uses Apple MLX) or any CPU host (PyTorch fallback)
 - [`uv`](https://docs.astral.sh/uv/) (Python 3.12 is managed automatically by `uv`)
 - [`ffmpeg`](https://ffmpeg.org/) on `PATH` for `.m4a`/fallback decoding and `.mp3` output (`brew install ffmpeg`)
 
@@ -38,20 +38,22 @@ deformer-stems song.mp3
 ### Basic examples
 
 ```bash
-# Separate a track with the default DeFormer-M checkpoint into "<track> - stems/"
-deformer-stems "/Users/jake/Downloads/Feeling Jamsheed.mp3"
+# Fast 12-stem separation with MLX fp16 + DeFormer-S (~2.1s per 4s window on M5 Max)
+deformer-stems "/Users/jake/Downloads/Feeling Jamsheed.mp3" --model s --overlap 0.25
 
-# Use the faster/smaller DeFormer-S checkpoint with lower overlap
-deformer-stems song.mp3 --model s --overlap 0.25
+# Highest-quality separation with default DeFormer-M (MLX fp16 by default on Apple Silicon)
+deformer-stems song.mp3
+
+# Choose explicit backend / dtype
+deformer-stems song.mp3 --model s --backend mlx --dtype fp16
+deformer-stems song.mp3 --model s --backend mlx --dtype fp32
+deformer-stems song.mp3 --model s --backend torch --device cpu
 
 # Export only selected stems as FLAC into a custom output directory
 deformer-stems song.m4a --stems drums,bass,vocals --format flac -o ./stems
 
 # Separate multiple tracks into ./out/<track_stem>/<stem>.wav and skip silent stems
 deformer-stems track1.mp3 track2.flac -o ./out --skip-silent --silence-db -60
-
-# Run on CPU (avoids macOS GPU/WindowServer load during long runs)
-deformer-stems song.mp3 --device cpu
 
 # Use a custom local checkpoint or URL
 deformer-stems song.wav --ckpt /path/to/custom.pt
@@ -75,16 +77,29 @@ deformer-stems song.wav --ckpt /path/to/custom.pt
 | `paper` | `deformer_paper.pt` | Paper architecture checkpoint |
 | `paper_adv` | `deformer_paper_adv.pt` | Paper architecture + adversarial fine-tuning |
 
-Checkpoints are cached in `~/.cache/deformer-stems/` (override with `DEFORMER_STEMS_CACHE_DIR`).
+Checkpoints are cached in `~/.cache/deformer-stems/` (override with `DEFORMER_STEMS_CACHE_DIR`), and converted MLX `.safetensors` weights are cached in `~/.cache/deformer-stems/mlx/`.
 
-### Apple Silicon performance notes
+### Apple Silicon Benchmarks (Apple M5 Max, 64 GB, MLX 0.33.0)
 
-- DeFormer operates on fixed 4.0-second windows with axial joint attention across all 12 stems (`K=12`). On Apple Silicon, PyTorch MPS executes all ops natively in float32 without requiring `PYTORCH_ENABLE_MPS_FALLBACK=1` and matches CPU within ~`3.6e-7` max absolute difference.
-- However, the full DeFormer-M model is very compute- and memory-bandwidth-intensive (~36–46s per 4s window on M5 Max MPS), which can cause heavy macOS desktop/UI lag while running on MPS.
-- Tips for faster or lighter local runs:
-  - Use `--model s` (`deformer_s.pt`, 46M params) for roughly 2x faster inference.
-  - Lower `--overlap` (e.g., `--overlap 0.25` or `--overlap 0.0`) to reduce the number of 4s windows.
-  - Use `--device cpu` to keep the macOS GPU/UI responsive during long background runs.
+Single 4.0-second window (`176,400` samples @ 44.1 kHz, 12 stems), measured on real audio after 1 warmup window:
+
+| Model | Backend / Dtype | Cached Load | Time / 4s window | Peak MLX Mem | Max Diff vs PyTorch CPU | SNR vs PyTorch CPU |
+| --- | --- | --- | --- | --- | --- | --- |
+| `DeFormer-S` (46M) | **MLX `fp16` (default)** | **0.02s** | **2.10s** | **7.39 GB** | `7.38e-4` | **50.0 dB** |
+| `DeFormer-S` (46M) | MLX `bf16` | 0.06s | 2.30s | 7.39 GB | `5.86e-3` | 33.9 dB |
+| `DeFormer-S` (46M) | MLX `fp32` | 0.02s | 4.14s | 14.76 GB | `7.62e-4` | 55.7 dB |
+| `DeFormer-S` (46M) | PyTorch CPU `fp32` | — | 58.24s | — | 0 (ref) | ∞ |
+| `DeFormer-M` (152.5M) | **MLX `fp16` (default)** | **0.04s** | **10.72s** | **11.23 GB** | `9.26e-4` | **52.0 dB** |
+| `DeFormer-M` (152.5M) | MLX `bf16` | 0.04s | 9.54s | 11.23 GB | `5.05e-3` | 35.3 dB |
+| `DeFormer-M` (152.5M) | MLX `fp32` | 0.04s | 14.34s | 22.43 GB | `9.99e-4` | 56.2 dB |
+| `DeFormer-M` (152.5M) | PyTorch MPS `fp32` | — | 36.5–45.7s | — | `3.58e-7` | — |
+| `DeFormer-M` (152.5M) | PyTorch CPU `fp32` | — | 172.26s | — | 0 (ref) | ∞ |
+
+Notes:
+- `--dtype auto` defaults to **`fp16`** because it achieves **50–52 dB SNR** vs PyTorch CPU `fp32` (~16 dB cleaner than `bf16`) with zero NaNs/Infs and fastest runtime on `DeFormer-S`.
+- On MLX CPU `fp32`, the MLX port matches PyTorch CPU `fp32` to `1.79e-7` max absolute difference; on M5 Max GPU (`applegpu_g17s`), MLX `fp32` matmuls use M5's reduced-precision neural accelerator path (`~56 dB` SNR).
+- Slot-chunked decoding (`slot_chunk_size=2`) cuts peak decoder unified memory by ~3x (e.g., `DeFormer-S` peak dropped from `23.0 GB` to `7.39 GB`) while speeding up decode by ~32%.
+- Full-track end-to-end run on `Feeling Jamsheed.mp3` (209.2s, 48 kHz stereo) with `DeFormer-S` MLX `fp16` (`--overlap 0.25`, 70 windows) completed in **265.8s (4m 26s)** cleanly without freezing macOS.
 
 ## Development & Tests
 

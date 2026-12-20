@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "deformer @ git+https://github.com/facebookresearch/DeFormer.git",
+    "mlx>=0.22; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "torch>=2.6",
     "torchaudio>=2.6",
     "soundfile>=0.12",

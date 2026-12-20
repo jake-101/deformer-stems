@@ -9,7 +9,7 @@ from typing import Sequence
 
 from .audio import StemStats, compute_level_stats, format_summary_table, read_audio, write_audio
 from .checkpoints import DEFAULT_MODEL, MODEL_PRESETS, resolve_checkpoint
-from .separator import VALID_DEVICES, VALID_STEMS, ManagedSeparator
+from .separator import VALID_BACKENDS, VALID_DEVICES, VALID_DTYPES, VALID_STEMS, ManagedSeparator
 
 
 def parse_stems_arg(raw: str | None) -> list[str]:
@@ -98,10 +98,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output audio format.",
     )
     parser.add_argument(
+        "--backend",
+        choices=list(VALID_BACKENDS),
+        default="auto",
+        help="Inference backend: 'auto' prefers MLX on Apple Silicon, falling back to PyTorch.",
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=list(VALID_DTYPES),
+        default="auto",
+        help="Compute dtype for MLX ('auto' selects the fastest accurate dtype).",
+    )
+    parser.add_argument(
         "--device",
         choices=list(VALID_DEVICES),
         default="auto",
-        help="Compute device: 'auto' prefers MPS on Apple Silicon and falls back to CPU on error.",
+        help="Compute device: 'auto' prefers MLX/MPS on Apple Silicon and falls back to CPU on error.",
     )
     parser.add_argument(
         "--overlap",
@@ -162,6 +174,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     separator = ManagedSeparator(
         checkpoint_path=ckpt_path,
         requested_device=args.device,
+        requested_backend=args.backend,
+        dtype=args.dtype,
         overlap=args.overlap,
         batch_size=args.batch_size,
         verbose=True,
@@ -208,7 +222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         print(
             f"Done in {result.elapsed_seconds:.2f}s "
-            f"(device={result.device_used}"
+            f"(backend={result.backend_used}, device={result.device_used}, dtype={result.dtype_used}"
             f"{', fallback from mps' if result.fell_back_to_cpu else ''}):"
         )
         print(format_summary_table(stats))

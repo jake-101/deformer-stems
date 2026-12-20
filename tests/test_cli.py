@@ -21,6 +21,8 @@ def test_parse_args_defaults():
     assert args.ckpt is None
     assert args.stem_list == list(VALID_STEMS)
     assert args.output_format == "wav"
+    assert args.backend == "auto"
+    assert args.dtype == "auto"
     assert args.device == "auto"
     assert args.overlap == 0.5
     assert args.batch_size == 1
@@ -41,6 +43,10 @@ def test_parse_args_custom_options():
             "drums, vocals , drums",
             "--format",
             "mp3",
+            "--backend",
+            "mlx",
+            "--dtype",
+            "fp16",
             "--device",
             "cpu",
             "--overlap",
@@ -57,6 +63,8 @@ def test_parse_args_custom_options():
     assert args.model == "s"
     assert args.stem_list == ["drums", "vocals"]
     assert args.output_format == "mp3"
+    assert args.backend == "mlx"
+    assert args.dtype == "fp16"
     assert args.device == "cpu"
     assert args.overlap == 0.25
     assert args.batch_size == 2
@@ -72,6 +80,8 @@ def test_parse_args_custom_options():
         ["song.mp3", "--batch-size", "0"],
         ["song.mp3", "--stems", "drums,banjo"],
         ["song.mp3", "--model", "xxl"],
+        ["song.mp3", "--backend", "onnx"],
+        ["song.mp3", "--dtype", "int4"],
     ],
 )
 def test_parse_args_rejects_invalid_values(bad_argv):

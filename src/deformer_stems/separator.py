@@ -1,7 +1,8 @@
-"""Device selection, MPS fallback, and overlap-add separation wrapper."""
+"""Backend/device selection, MLX & PyTorch separator wrappers, and MPS fallback."""
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 import time
 from dataclasses import dataclass
@@ -14,6 +15,8 @@ from deformer.model.deformer import SLOT_NAMES
 
 VALID_STEMS: tuple[str, ...] = tuple(SLOT_NAMES)
 VALID_DEVICES: tuple[str, ...] = ("auto", "mps", "cpu")
+VALID_BACKENDS: tuple[str, ...] = ("auto", "mlx", "torch")
+VALID_DTYPES: tuple[str, ...] = ("auto", "bf16", "fp16", "fp32")
 
 
 @dataclass(frozen=True)
@@ -24,11 +27,43 @@ class SeparationResult:
     device_used: str
     fell_back_to_cpu: bool
     elapsed_seconds: float
+    backend_used: str = "torch"
+    dtype_used: str = "fp32"
+
+
+def mlx_is_available() -> bool:
+    """Return True if Apple MLX is importable and a Metal GPU device is available."""
+    if importlib.util.find_spec("mlx.core") is None:
+        return False
+    try:
+        import mlx.core as mx
+
+        return mx.metal.is_available()
+    except Exception:
+        return False
 
 
 def mps_is_available() -> bool:
     """Return True if PyTorch MPS is built and available on this host."""
     return bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+
+
+def select_backend(requested_backend: str = "auto", requested_device: str = "auto") -> str:
+    """Resolve `auto|mlx|torch` into a concrete backend name (`mlx` or `torch`)."""
+    if requested_backend not in VALID_BACKENDS:
+        raise ValueError(
+            f"Unknown backend {requested_backend!r}; expected one of: {', '.join(VALID_BACKENDS)}"
+        )
+    if requested_backend == "mlx":
+        if importlib.util.find_spec("mlx.core") is None:
+            raise RuntimeError("MLX backend requested (--backend mlx), but `mlx` is not installed.")
+        return "mlx"
+    if requested_backend == "torch":
+        return "torch"
+    # requested_backend == "auto"
+    if requested_device in ("mps", "cpu"):
+        return "torch"
+    return "mlx" if mlx_is_available() else "torch"
 
 
 def select_device(requested: str = "auto") -> str:
@@ -52,7 +87,7 @@ def validate_finite_stems(stems: dict[str, torch.Tensor]) -> None:
 
 
 class ProgressSeparator(Separator):
-    """DeFormer `Separator` that clears MPS cache between batches and reports progress."""
+    """PyTorch DeFormer `Separator` that clears MPS cache between batches and reports progress."""
 
     def __init__(
         self,
@@ -97,33 +132,62 @@ class ProgressSeparator(Separator):
 
 
 class ManagedSeparator:
-    """Holds a loaded DeFormer model and handles automatic MPS -> CPU fallback."""
+    """Holds a loaded DeFormer model (MLX or PyTorch) and handles progress & fallback."""
 
     def __init__(
         self,
         checkpoint_path: Path,
         requested_device: str = "auto",
+        requested_backend: str = "auto",
+        dtype: str = "auto",
         overlap: float = 0.5,
         batch_size: int = 1,
         verbose: bool = True,
     ) -> None:
+        if dtype not in VALID_DTYPES:
+            raise ValueError(f"Unknown dtype {dtype!r}; expected one of: {', '.join(VALID_DTYPES)}")
         self.checkpoint_path = Path(checkpoint_path)
         self.requested_device = requested_device
+        self.requested_backend = requested_backend
+        self.requested_dtype = dtype
         self.overlap = overlap
         self.batch_size = batch_size
         self.verbose = verbose
-        self.device_used = select_device(requested_device)
+
+        self.backend_used = select_backend(requested_backend, requested_device)
         self.fell_back_to_cpu = False
-        self.model = self._load_with_fallback(self.device_used)
+
+        if self.backend_used == "mlx":
+            import mlx.core as mx
+
+            from .mlx_model import load_mlx_model, resolve_mlx_dtype
+
+            if requested_device == "cpu":
+                mx.set_default_device(mx.cpu)
+                self.device_used = "mlx-cpu"
+            else:
+                mx.set_default_device(mx.gpu)
+                self.device_used = "mlx-gpu"
+            mx_dtype = resolve_mlx_dtype(dtype)
+            self.dtype_used = str(mx_dtype).split(".")[-1]
+            self._log(
+                f"Loading checkpoint {self.checkpoint_path.name} with MLX "
+                f"(device={self.device_used}, dtype={self.dtype_used})..."
+            )
+            self.model = load_mlx_model(self.checkpoint_path, dtype=mx_dtype)
+        else:
+            self.device_used = select_device(requested_device)
+            self.dtype_used = "fp32"
+            self.model = self._load_torch_with_fallback(self.device_used)
 
     def _log(self, message: str) -> None:
         if self.verbose:
             sys.stderr.write(f"[deformer-stems] {message}\n")
             sys.stderr.flush()
 
-    def _load_with_fallback(self, device: str):
+    def _load_torch_with_fallback(self, device: str):
         try:
-            self._log(f"Loading checkpoint {self.checkpoint_path.name} on {device}...")
+            self._log(f"Loading checkpoint {self.checkpoint_path.name} on torch/{device}...")
             return load_model(self.checkpoint_path, device=device)
         except Exception as exc:
             if device == "mps" and self.requested_device == "auto":
@@ -146,7 +210,7 @@ class ManagedSeparator:
             eta = rate * max(total - done, 0)
             end = "\n" if done >= total else "\r"
             sys.stderr.write(
-                f"[deformer-stems] Windows {done}/{total} ({self.device_used}, "
+                f"[deformer-stems] Windows {done}/{total} ({self.backend_used}/{self.device_used}, "
                 f"{elapsed:.1f}s elapsed, ~{eta:.1f}s remaining){end}"
             )
             sys.stderr.flush()
@@ -159,7 +223,28 @@ class ManagedSeparator:
         sample_rate: int,
         stems: Sequence[str] | None = None,
     ) -> SeparationResult:
-        """Separate a waveform tensor into stems, falling back to CPU on MPS failure."""
+        """Separate a waveform tensor into stems."""
+        if self.backend_used == "mlx":
+            from .mlx_model import MLXSeparator
+
+            t0 = time.perf_counter()
+            sep = MLXSeparator(
+                self.model,
+                overlap=self.overlap,
+                batch_size=self.batch_size,
+                progress_callback=self._make_progress_cb(),
+            )
+            outputs = sep.separate(wav, sample_rate, stems)
+            validate_finite_stems(outputs)
+            return SeparationResult(
+                stems=outputs,
+                device_used=self.device_used,
+                fell_back_to_cpu=False,
+                elapsed_seconds=time.perf_counter() - t0,
+                backend_used="mlx",
+                dtype_used=self.dtype_used,
+            )
+
         t0 = time.perf_counter()
         try:
             sep = ProgressSeparator(
@@ -175,6 +260,8 @@ class ManagedSeparator:
                 device_used=self.device_used,
                 fell_back_to_cpu=self.fell_back_to_cpu,
                 elapsed_seconds=time.perf_counter() - t0,
+                backend_used="torch",
+                dtype_used=self.dtype_used,
             )
         except Exception as exc:
             if self.device_used == "mps" and self.requested_device == "auto":
@@ -199,5 +286,7 @@ class ManagedSeparator:
                     device_used="cpu",
                     fell_back_to_cpu=True,
                     elapsed_seconds=time.perf_counter() - t_cpu,
+                    backend_used="torch",
+                    dtype_used=self.dtype_used,
                 )
             raise
