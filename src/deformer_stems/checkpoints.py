@@ -190,6 +190,88 @@ def resolve_mlx_direct_checkpoint(
     )
 
 
+def prefetch_mlx_models(
+    models: list[str] | tuple[str, ...],
+    repo: str | None = None,
+    cache_dir: Path | None = None,
+    progress_callback: Callable[[str, str, int, int | None, int, int], None] | None = None,
+    downloader: Callable[[str, Path, Callable[[int, int | None], None]], Path] | None = None,
+) -> dict[str, MLXBundleFiles]:
+    """Download pre-converted fp16 MLX weights + configs for `models` from Hugging Face.
+
+    Only the `s` and `m` presets are available as direct MLX bundles. Existing
+    complete files are reused without network access. Returns a mapping of
+    preset -> `MLXBundleFiles` with local cache paths.
+    """
+    ordered: list[str] = []
+    for raw in models:
+        name = str(raw).strip().lower()
+        if name not in MLX_HF_DIRECT_PRESETS:
+            raise ValueError(
+                f"Unknown MLX download preset {raw!r}; expected one of: "
+                f"{', '.join(MLX_HF_DIRECT_PRESETS)}"
+            )
+        if name not in ordered:
+            ordered.append(name)
+    if not ordered:
+        raise ValueError("At least one model preset (s or m) is required for download")
+
+    resolved_repo = get_mlx_hf_repo(repo)
+    if resolved_repo is None:
+        raise RuntimeError(
+            "No Hugging Face MLX repo is configured; pass --mlx-hf-repo or set DEFORMER_MLX_HF_REPO."
+        )
+
+    tasks: list[tuple[str, str, Path, str]] = []
+    for model in ordered:
+        weights_name, config_name = mlx_hf_filenames(model)
+        weights_path, config_path = mlx_direct_cache_paths(model, cache_dir=cache_dir)
+        tasks.append((model, weights_name, weights_path, mlx_hf_url(resolved_repo, weights_name)))
+        tasks.append((model, config_name, config_path, mlx_hf_url(resolved_repo, config_name)))
+
+    def _default_download(url: str, dest: Path, cb: Callable[[int, int | None], None]) -> Path:
+        return download_file_atomic(url, dest, progress_callback=cb)
+
+    fetch = downloader if downloader is not None else _default_download
+    file_count = len(tasks)
+    result: dict[str, MLXBundleFiles] = {}
+
+    for model in ordered:
+        weights_path, config_path = mlx_direct_cache_paths(model, cache_dir=cache_dir)
+        result[model] = MLXBundleFiles(
+            preset=model,
+            repo=resolved_repo,
+            weights_path=weights_path,
+            config_path=config_path,
+        )
+
+    for file_index, (model, filename, dest, url) in enumerate(tasks, start=1):
+        total_size: int | None = None
+
+        def _cb(downloaded: int, total: int | None, _model=model, _filename=filename, _index=file_index) -> None:
+            nonlocal total_size
+            if total is not None:
+                total_size = total
+            if progress_callback is not None:
+                progress_callback(
+                    _model, _filename, int(downloaded), total, _index, file_count
+                )
+
+        if dest.is_file() and dest.stat().st_size > 0:
+            size = dest.stat().st_size
+            if progress_callback is not None:
+                progress_callback(model, filename, size, size, file_index, file_count)
+            continue
+        try:
+            fetch(url, dest, _cb)
+        except Exception as exc:
+            raise MLXBundleUnavailableError(f"Failed to download {filename} from {url}: {exc}") from exc
+        if not dest.is_file() or dest.stat().st_size == 0:
+            raise MLXBundleUnavailableError(f"Downloaded file is missing or empty: {dest}")
+
+    return result
+
+
 def get_cache_dir() -> Path:
     """Return the checkpoint cache directory (outside the repository)."""
     override = os.environ.get(CACHE_DIR_ENV)

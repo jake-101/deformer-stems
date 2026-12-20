@@ -20,6 +20,7 @@ from deformer_stems.checkpoints import (
     mlx_direct_needs_download,
     mlx_hf_filenames,
     mlx_hf_url,
+    prefetch_mlx_models,
     resolve_checkpoint,
     resolve_mlx_direct_checkpoint,
 )
@@ -575,3 +576,66 @@ def test_export_script_tiny_checksum_and_tamper_verification(tmp_path):
     # Tampering with a file is detected by checksum comparison.
     (tmp_path / "LICENSE").write_text("tampered\n")
     assert export_hf_mlx.sha256_file(tmp_path / "LICENSE") != lines[0].split("  ", 1)[0]
+
+
+def test_prefetch_mlx_models_downloads_bundle_with_progress_and_reuses_cache(tmp_path):
+    calls: list[tuple[str, str]] = []
+    events: list[tuple[str, str, int, int | None, int, int]] = []
+
+    def fake_downloader(url: str, dest: Path, cb):
+        calls.append((url, dest.name))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        cb(40, 100)
+        cb(100, 100)
+        dest.write_bytes(b"x" * 100)
+        return dest
+
+    result = prefetch_mlx_models(
+        ["s", "m"],
+        repo="jake/DeFormer-MLX",
+        cache_dir=tmp_path,
+        progress_callback=lambda *args: events.append(args),
+        downloader=fake_downloader,
+    )
+    assert set(result) == {"s", "m"}
+    assert result["s"].weights_path.name == "deformer_s_fp16.safetensors"
+    assert result["m"].config_path.name == "deformer_m.config.json"
+    assert all(f.weights_path.is_file() and f.config_path.is_file() for f in result.values())
+    assert [name for _, name in calls] == [
+        "deformer_s_fp16.safetensors",
+        "deformer_s.config.json",
+        "deformer_m_fp16.safetensors",
+        "deformer_m.config.json",
+    ]
+    assert calls[0][0] == "https://huggingface.co/jake/DeFormer-MLX/resolve/main/deformer_s_fp16.safetensors"
+    assert events[0] == ("s", "deformer_s_fp16.safetensors", 40, 100, 1, 4)
+    assert events[1] == ("s", "deformer_s_fp16.safetensors", 100, 100, 1, 4)
+    assert events[-1] == ("m", "deformer_m.config.json", 100, 100, 4, 4)
+
+    # Second run hits the cache and never touches the network.
+    cached_events: list[tuple[str, str, int, int | None, int, int]] = []
+
+    def fail_downloader(url: str, dest: Path, cb):
+        raise AssertionError(f"cache hit must not download: {url}")
+
+    again = prefetch_mlx_models(
+        ["s", "m"],
+        repo="jake/DeFormer-MLX",
+        cache_dir=tmp_path,
+        progress_callback=lambda *args: cached_events.append(args),
+        downloader=fail_downloader,
+    )
+    assert set(again) == {"s", "m"}
+    assert cached_events == [
+        ("s", "deformer_s_fp16.safetensors", 100, 100, 1, 4),
+        ("s", "deformer_s.config.json", 100, 100, 2, 4),
+        ("m", "deformer_m_fp16.safetensors", 100, 100, 3, 4),
+        ("m", "deformer_m.config.json", 100, 100, 4, 4),
+    ]
+
+
+def test_prefetch_mlx_models_validates_presets(tmp_path):
+    with pytest.raises(ValueError, match="Unknown MLX download preset"):
+        prefetch_mlx_models(["paper"], repo="jake/DeFormer-MLX", cache_dir=tmp_path)
+    with pytest.raises(ValueError, match="At least one model"):
+        prefetch_mlx_models([], repo="jake/DeFormer-MLX", cache_dir=tmp_path)

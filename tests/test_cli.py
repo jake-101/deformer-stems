@@ -457,3 +457,116 @@ with (
     assert progress and all(e["total_windows"] == 99 for e in progress)
     # No partial `stem`/`done` events after cancellation.
     assert not any(e["event"] in ("stem", "done") for e in events)
+
+
+def test_parse_args_download_only_models():
+    args = parse_args(
+        [
+            "--download-only",
+            "--models",
+            "s,m",
+            "--mlx-hf-repo",
+            "jake/DeFormer-MLX",
+            "--json-progress",
+        ]
+    )
+    assert args.download_only is True
+    assert args.download_model_list == ["s", "m"]
+    assert args.inputs == []
+    assert args.json_progress is True
+    assert args.mlx_hf_repo == "jake/DeFormer-MLX"
+
+    single = parse_args(["--download-only", "--model", "s"])
+    assert single.download_model_list == ["s"]
+
+    default_model = parse_args(["--download-only"])
+    assert default_model.download_model_list == ["m"]
+
+    for bad_argv in (
+        ["--download-only", "--model", "paper"],
+        ["--download-only", "--models", "s,paper"],
+        ["--models", "s", "song.wav"],
+        [],
+    ):
+        with pytest.raises(SystemExit):
+            parse_args(bad_argv)
+
+
+def test_cli_download_only_json_progress_bytes_and_percent(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DEFORMER_STEMS_CACHE_DIR", str(tmp_path))
+    downloads: list[tuple[str, Path]] = []
+
+    def fake_download(url, dest, progress_callback=None, chunk_size=1024):
+        downloads.append((url, dest))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        progress_callback(400, 1000)
+        progress_callback(1000, 1000)
+        dest.write_bytes(b"x" * 1000)
+        return dest
+
+    monkeypatch.setattr("deformer_stems.checkpoints.download_file_atomic", fake_download)
+    rc = main(
+        [
+            "--download-only",
+            "--models",
+            "s,m",
+            "--json-progress",
+            "--mlx-hf-repo",
+            "jake/DeFormer-MLX",
+        ]
+    )
+    assert rc == 0
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert events[0] == {
+        "event": "stage",
+        "stage": "downloading",
+        "message": "Downloading DeFormer-S + DeFormer-M MLX weights from jake/DeFormer-MLX...",
+    }
+    download_events = [ev for ev in events if ev["event"] == "download"]
+    assert len(download_events) == 8
+    assert download_events[0] == {
+        "event": "download",
+        "model": "s",
+        "filename": "deformer_s_fp16.safetensors",
+        "bytes_downloaded": 400,
+        "bytes_total": 1000,
+        "percent": 40.0,
+        "file_index": 1,
+        "file_count": 4,
+    }
+    assert download_events[1]["percent"] == 100.0
+    assert download_events[-1]["model"] == "m"
+    assert download_events[-1]["filename"] == "deformer_m.config.json"
+    assert download_events[-1]["file_index"] == 4
+    assert download_events[-1]["file_count"] == 4
+    assert events[-1]["event"] == "done"
+    assert len(downloads) == 4
+    cache = tmp_path / "mlx"
+    assert (cache / "deformer_s_fp16.safetensors").is_file()
+    assert (cache / "deformer_s.config.json").is_file()
+    assert (cache / "deformer_m_fp16.safetensors").is_file()
+    assert (cache / "deformer_m.config.json").is_file()
+
+
+def test_cli_download_only_error_event(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DEFORMER_STEMS_CACHE_DIR", str(tmp_path))
+
+    def boom(url, dest, progress_callback=None, chunk_size=1024):
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr("deformer_stems.checkpoints.download_file_atomic", boom)
+    rc = main(
+        [
+            "--download-only",
+            "--model",
+            "s",
+            "--mlx-hf-repo",
+            "jasperketon3/DeFormer-MLX",
+            "--json-progress",
+        ]
+    )
+    assert rc == 1
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert events[0]["event"] == "stage"
+    assert events[-1]["event"] == "error"
+    assert "deformer_s_fp16.safetensors" in events[-1]["message"]

@@ -15,10 +15,12 @@ Native Apple Silicon 12-stem music source separation powered by Meta FAIR's **De
 - **Native Apple MLX backend** (`--backend auto|mlx|torch`): a full channels-last (`NHWC`/`NLC`) MLX port of DeFormer with exact 2-axis FIS-RoPE, fused `mx.fast.scaled_dot_product_attention`, slot-chunked decoding to bound unified memory, and atomic `.safetensors` weight caching.
 - **12 stems:** `drums`, `bass`, `vocals`, `piano`, `ac_guitar`, `e_guitar`, `wind`, `pitched_perc`, `keys`, `sitar`, `sfx`, `strings`.
 - **Two models:** `DeFormer-S` (46M, fast daily driver) and `DeFormer-M` (152.5M, highest quality), loaded directly as pre-converted fp16 weights from Hugging Face (`jasperketon3/DeFormer-MLX`).
-- **Studio controls:** About and Preferences panels, resumable defaults (model, overlap, format, output folder, auto-skip silent stems + threshold, Hugging Face MLX repo, model cache size/clear), custom model cache, and a clear first-run status message while the tiny MLX runtime bootstraps.
+- **Explicit first-run opt-in:** DeFormer Studio never silently downloads model weights. A First-Run Setup modal explains the weights source and license and offers **Download DeFormer-S (~88 MB)**, **Download DeFormer-M (~291 MB)**, **Download Both (~379 MB)**, or **Skip for now** — with live byte/percent download progress.
+- **Studio controls:** About and Preferences panels, resumable defaults (model, overlap, format, output folder, auto-skip silent stems + threshold, Hugging Face MLX repo, model cache size/clear), saved download opt-in state, custom model cache, and a clear first-run status message while the tiny MLX runtime bootstraps.
+- **No surprise downloads later:** if you skipped setup and press **Separate** for a model that is not cached locally yet, an inline prompt asks *“DeFormer-S (~88 MB) is not downloaded yet. Download from jasperketon3/DeFormer-MLX and separate?”* with **Download & Separate** / **Cancel** before any network access.
 - **Bring your own audio:** drag-and-drop or browse `.mp3`, `.wav`, `.flac`, `.m4a`, `.aac`, `.aiff`, `.caf`, and `.ogg`. On stock macOS without `ffmpeg`, compressed formats decode through Apple's built-in `/usr/bin/afconvert` automatically.
 - **Results:** per-stem RMS / peak dBFS meters, instant `Play` / `Stop` preview (`afplay`), `Reveal` in Finder, and automatic skipping of silent stems.
-- **Structured progress:** `--json-progress` emits newline-delimited JSON events (`stage`, `progress`, `stem`, `done`, `error`) for GUIs and automation, including clean `SIGTERM`/`SIGINT` cancellation.
+- **Structured progress:** `--json-progress` emits newline-delimited JSON events (`stage`, `progress`, `download`, `stem`, `done`, `error`) for GUIs and automation, including clean `SIGTERM`/`SIGINT` cancellation.
 
 ## Download & Install (v0.1.0)
 
@@ -39,9 +41,10 @@ Grab the latest release from **[GitHub Releases](https://github.com/jake-101/def
    ```bash
    xattr -cr /Applications/DeFormer.app
    ```
-3. On first launch, DeFormer Studio automatically prepares the tiny Apple MLX runtime into `~/Library/Application Support/DeFormer Studio/venv` (status: *“Preparing Apple MLX runtime (first run only)...”*). This needs an internet connection once and usually finishes in seconds.
-4. The first separation downloads the pre-converted fp16 MLX weights for the chosen model from **[`jasperketon3/DeFormer-MLX`](https://huggingface.co/jasperketon3/DeFormer-MLX)** into `~/.cache/deformer-stems/mlx/` (~92 MB for S, ~305 MB for M). Everything after that runs offline on-device.
-5. Open **Preferences** to set defaults and manage the model cache; open **About** for version, links, and license attribution.
+3. On first launch, DeFormer Studio automatically prepares the tiny Apple MLX runtime into `~/Library/Application Support/DeFormer Studio/venv` (status: *“Preparing Apple MLX runtime (first run only)...”*). This uses only `mlx`, `numpy`, and `soundfile`, needs an internet connection once, and usually finishes in seconds.
+4. **First-Run Setup (explicit opt-in):** when `download_opt_in` is false and no `.safetensors` weights exist yet, a crisp setup modal explains that DeFormer Studio runs Meta FAIR's DeFormer locally on Apple Silicon using weights from **[`jasperketon3/DeFormer-MLX`](https://huggingface.co/jasperketon3/DeFormer-MLX)** (CC-BY-NC-4.0, non-commercial / personal use). Choose **Download DeFormer-S (~88 MB, Fast — recommended)**, **Download DeFormer-M (~291 MB, High Quality)**, **Download Both (~379 MB)**, or **Skip for now**. Nothing is downloaded unless you opt in; live progress is shown while weights save to `~/.cache/deformer-stems/mlx/`, after which the workspace unlocks and runs offline.
+5. **Skipping is safe:** choosing **Skip for now** downloads nothing and leaves `download_opt_in` false. If you later press **Separate** for an uncached model, the app shows an inline confirmation prompt (*“DeFormer-S (~88 MB) is not downloaded yet. Download from jasperketon3/DeFormer-MLX and separate?”* with **Download & Separate** / **Cancel**).
+6. Open **Preferences** to set defaults and manage the model cache; open **About** for version, links, and license attribution.
 
 > **MP3 output** still requires `ffmpeg` on `PATH` (or `brew install ffmpeg`). Input decoding and **WAV / FLAC** output work on a stock Mac with zero extra tools.
 
@@ -83,13 +86,18 @@ uv run deformer-stems "song.wav" --skip-silent --silence-db -55
 
 # Machine-readable progress for GUIs and automation
 uv run deformer-stems "song.mp3" --model s --json-progress -o ./out
+
+# Pre-download / prefetch MLX weights only (no audio input; explicit opt-in)
+uv run deformer-stems --download-only --model s --json-progress
+uv run deformer-stems --download-only --models s,m --mlx-hf-repo jasperketon3/DeFormer-MLX
 ```
 
 - **Models:** `--model s` (DeFormer-S), `--model m` (DeFormer-M, default), `--model paper`, `--model paper_adv`. The direct pre-converted MLX path is used for `s`/`m` with `fp16`/`auto` when a Hugging Face repo is configured (default `jasperketon3/DeFormer-MLX`, override with `--mlx-hf-repo` or `DEFORMER_MLX_HF_REPO`). Other modes fall back to the official `facebook/DeFormer` `.pt` checkpoint.
 - **Backends:** `--backend auto` prefers Apple MLX on Apple Silicon and falls back to PyTorch when installed. `--dtype auto` uses `fp16` for MLX. `--device auto|mps|cpu` controls placement.
 - **Output:** with one input and `-o DIR`, stems go directly into `DIR`; with multiple inputs, each track gets `DIR/<track_stem>/`. Without `-o`, the default is `<input_parent>/<input_stem> - stems/`.
 - **Formats:** `.wav` (32-bit float), `.flac` (24-bit PCM), `.mp3` (320 kbps, requires `ffmpeg`). Input decoding falls back to `ffmpeg` when present, then macOS `afconvert`.
-- **Progress events:** `--json-progress` emits one flushed JSON object per line on stdout (`stage`, `progress`, `stem`, `done`, `error`); diagnostics stay on stderr. `SIGTERM`/`SIGINT` cancel cleanly with exit code 130.
+- **Download-only / prefetch:** `--download-only` accepts `--model s|m` or `--models s,m` (both), skips files already cached, and exits without needing audio inputs. With `--json-progress` it emits `{"event":"download","model":"s","filename":"deformer_s_fp16.safetensors","bytes_downloaded":...,"bytes_total":...,"percent":...,"file_index":1,"file_count":4}` progress lines while streaming.
+- **Progress events:** `--json-progress` emits one flushed JSON object per line on stdout (`stage`, `progress`, `download`, `stem`, `done`, `error`); diagnostics stay on stderr. `SIGTERM`/`SIGINT` cancel cleanly with exit code 130.
 
 ## Build from source
 

@@ -56,15 +56,21 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Generate a polished .icns from the stdlib Python icon generator (no extra deps).
+# Build the native macOS .icns from the committed 1024x1024 squircle icon.
+ICON_SOURCE="$ROOT/app/assets/AppIcon-1024.png"
+if [ ! -f "$ICON_SOURCE" ]; then
+  echo "[build-app] error: missing custom icon at $ICON_SOURCE" >&2
+  exit 1
+fi
+
 ICON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/deformer-icon.XXXXXX")"
 ICONSET="$ICON_TMP/AppIcon.iconset"
 mkdir -p "$ICONSET"
 cleanup() { rm -rf "$ICON_TMP"; }
 trap cleanup EXIT
 
-MASTER="$ICONSET/master-1024.png"
-python3 "$ROOT/scripts/make_icon.py" "$MASTER"
+MASTER="$ICON_TMP/master-1024.png"
+cp "$ICON_SOURCE" "$MASTER"
 cp "$MASTER" "$ICONSET/icon_512x512@2x.png"
 
 for size in 16 32 128 256 512; do
@@ -74,7 +80,6 @@ for size in 16 32 128 256 512; do
     sips -z "$double" "$double" "$MASTER" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
   fi
 done
-rm -f "$MASTER"
 
 if command -v iconutil >/dev/null 2>&1; then
   iconutil -c icns "$ICONSET" -o "$RESOURCES_DIR/AppIcon.icns"

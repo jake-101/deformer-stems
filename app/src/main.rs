@@ -4,9 +4,9 @@ mod preferences;
 use backend::{
     augmented_path, compute_eta, default_output_dir, format_audio_extensions, format_clock,
     format_db_level, is_supported_audio, level_fraction, parse_progress_line,
-    resolve_backend_launch, signal_process_group, spawn_backend, staged_fraction, stem_spec,
-    stop_child, BackendEvent, BackendMsg, ModelPreset, OutputFormat, OverlapPreset, RunningBackend,
-    SeparateOptions, StemSpec, STEM_COUNT, STEM_SPECS,
+    resolve_backend_launch, signal_process_group, spawn_backend, spawn_download,
+    staged_fraction, stem_spec, stop_child, BackendEvent, BackendMsg, ModelPreset, OutputFormat,
+    OverlapPreset, RunningBackend, SeparateOptions, StemSpec, STEM_COUNT, STEM_SPECS,
 };
 use gpui::{
     div, prelude::*, px, relative, rgb, rgba, size, AnyElement, App, Application, Bounds,
@@ -16,7 +16,8 @@ use gpui::{
 };
 use preferences::{
     bundled_venv_path, clear_directory, current_home, dir_size_bytes, format_bytes,
-    load_preferences, mlx_cache_dir, save_preferences, Preferences, APP_NAME, APP_VERSION,
+    is_model_cached_mlx, load_preferences, mlx_cache_dir, model_download_size_label,
+    save_preferences, should_show_first_run_setup, Preferences, APP_NAME, APP_VERSION,
     DEFAULT_MLX_HF_REPO, SILENCE_DB_CHOICES,
 };
 use std::cell::RefCell;
@@ -122,6 +123,18 @@ enum Modal {
     None,
     Preferences,
     About,
+    FirstRunSetup,
+}
+
+#[derive(Clone, Debug)]
+struct FirstRunDownload {
+    bytes_downloaded: u64,
+    bytes_total: Option<u64>,
+    percent: Option<f64>,
+    file_index: usize,
+    file_count: usize,
+    filename: Option<String>,
+    message: String,
 }
 
 struct DeFormerApp {
@@ -144,6 +157,11 @@ struct DeFormerApp {
     editing_hf_repo: bool,
     focus_handle: FocusHandle,
     project_env: Option<PathBuf>,
+
+    download_active: bool,
+    download_state: Option<FirstRunDownload>,
+    download_error: Option<String>,
+    pending_download_model: Option<ModelPreset>,
 
     phase: RunPhase,
     stage: String,
@@ -200,7 +218,15 @@ impl DeFormerApp {
             .as_deref()
             .map(dir_size_bytes)
             .unwrap_or(0);
+        let first_run_modal = if should_show_first_run_setup(&prefs, cache_path.as_deref()) {
+            Modal::FirstRunSetup
+        } else {
+            Modal::None
+        };
         let focus_handle = cx.focus_handle();
+        if first_run_modal != Modal::None {
+            window.focus(&focus_handle);
+        }
 
         let processes = Rc::new(RefCell::new(Processes::default()));
 
@@ -235,7 +261,7 @@ impl DeFormerApp {
             silence_db: prefs.silence_db,
             mlx_hf_repo: prefs.mlx_hf_repo.clone(),
             selected: [true; STEM_COUNT],
-            modal: Modal::None,
+            modal: first_run_modal,
             draft: prefs.clone(),
             prefs_error: None,
             cache_path,
@@ -243,6 +269,10 @@ impl DeFormerApp {
             editing_hf_repo: false,
             focus_handle,
             project_env,
+            download_active: false,
+            download_state: None,
+            download_error: None,
+            pending_download_model: None,
             prefs,
             phase: RunPhase::Idle,
             stage: "ready".into(),
@@ -274,7 +304,14 @@ impl DeFormerApp {
     }
 
     fn needs_animation(&self) -> bool {
-        self.is_busy() || self.processes.borrow().afplay.is_some()
+        self.is_busy() || self.download_active || self.processes.borrow().afplay.is_some()
+    }
+
+    fn is_model_cached(&self, model: ModelPreset) -> bool {
+        let Some(dir) = mlx_cache_dir() else {
+            return false;
+        };
+        is_model_cached_mlx(&dir, model.cli_value())
     }
 
     fn effective_out_dir(&self) -> Option<PathBuf> {
@@ -346,7 +383,7 @@ impl DeFormerApp {
 
             if disconnected && keep_receiver {
                 keep_receiver = false;
-                if self.is_busy() {
+                if self.is_busy() || self.download_active {
                     self.on_backend_exit(false, None);
                     changed = true;
                 }
@@ -389,6 +426,46 @@ impl DeFormerApp {
     }
 
     fn apply_event(&mut self, event: BackendEvent) -> bool {
+        if self.download_active {
+            match event {
+                BackendEvent::Stage { stage: _, message } => {
+                    if let Some(state) = &mut self.download_state {
+                        state.message = message;
+                    }
+                }
+                BackendEvent::Download {
+                    model,
+                    filename,
+                    bytes_downloaded,
+                    bytes_total,
+                    percent,
+                    file_index,
+                    file_count,
+                } => {
+                    if let Some(state) = &mut self.download_state {
+                        state.bytes_downloaded = bytes_downloaded;
+                        state.bytes_total = bytes_total;
+                        state.percent = percent;
+                        state.file_index = file_index;
+                        state.file_count = file_count;
+                        state.filename = Some(filename.clone());
+                        state.message = match percent {
+                            Some(pct) => format!(
+                                "Downloading DeFormer-{} · {filename} — {pct:.0}%",
+                                model.to_uppercase()
+                            ),
+                            None => format!("Downloading DeFormer-{} · {filename}...", model.to_uppercase()),
+                        };
+                    }
+                }
+                BackendEvent::Error { message } => {
+                    self.download_error = Some(message.clone());
+                    self.backend_error = Some(message);
+                }
+                _ => {}
+            }
+            return true;
+        }
         match event {
             BackendEvent::Stage { stage, message } => {
                 if self.phase == RunPhase::Running {
@@ -439,6 +516,7 @@ impl DeFormerApp {
                     skipped,
                 });
             }
+            BackendEvent::Download { .. } => {}
             BackendEvent::Error { message } => {
                 self.backend_error = Some(message);
             }
@@ -447,6 +525,10 @@ impl DeFormerApp {
     }
 
     fn on_backend_exit(&mut self, success: bool, code: Option<i32>) {
+        if self.download_active {
+            self.finish_download(success, code);
+            return;
+        }
         match self.phase {
             RunPhase::Cancelling => {
                 self.phase = RunPhase::Cancelled;
@@ -505,6 +587,37 @@ impl DeFormerApp {
         }
     }
 
+    fn finish_download(&mut self, success: bool, code: Option<i32>) {
+        self.download_active = false;
+        self.processes.borrow_mut().backend_pgid = None;
+        if success && self.download_error.is_none() {
+            self.prefs.download_opt_in = true;
+            let save_err = save_preferences(&self.prefs).err();
+            self.modal = Modal::None;
+            self.download_state = None;
+            self.download_error = None;
+            self.backend_error = None;
+            self.done_summary = None;
+            self.error_message = None;
+            self.refresh_cache_info();
+            self.stage = "ready".into();
+            self.stage_message = "Model weights ready — drop a track to begin.".into();
+            if let Some(err) = save_err {
+                self.error_message = Some(format!(
+                    "Weights downloaded, but preferences could not be saved: {err}"
+                ));
+            }
+        } else {
+            let message = self
+                .download_error
+                .clone()
+                .unwrap_or_else(|| self.failure_message(code));
+            self.download_error = Some(message);
+            self.download_state = None;
+            self.backend_error = None;
+        }
+    }
+
     // -- Actions ----------------------------------------------------------
 
     fn set_input(&mut self, path: PathBuf) {
@@ -543,6 +656,7 @@ impl DeFormerApp {
         self.start_instant = None;
         self.cancel_instant = None;
         self.force_killed = false;
+        self.pending_download_model = None;
     }
 
     fn handle_drop(&mut self, paths: &ExternalPaths) {
@@ -620,6 +734,22 @@ impl DeFormerApp {
     }
 
     fn start_run(&mut self, cx: &mut Context<Self>) {
+        self.start_run_impl(cx, false);
+    }
+
+    fn confirm_download_and_separate(&mut self, cx: &mut Context<Self>) {
+        if let Some(model) = self.pending_download_model.take() {
+            self.model = model;
+        }
+        self.start_run_impl(cx, true);
+    }
+
+    fn cancel_pending_download(&mut self, cx: &mut Context<Self>) {
+        self.pending_download_model = None;
+        cx.notify();
+    }
+
+    fn start_run_impl(&mut self, cx: &mut Context<Self>, allow_download: bool) {
         if self.is_busy() {
             return;
         }
@@ -633,6 +763,20 @@ impl DeFormerApp {
             self.error_message = Some("Select at least one stem to separate.".into());
             cx.notify();
             return;
+        }
+
+        if !allow_download && !self.is_model_cached(self.model) {
+            self.pending_download_model = Some(self.model);
+            self.error_message = None;
+            cx.notify();
+            return;
+        }
+        if allow_download {
+            self.prefs.download_opt_in = true;
+            let _ = save_preferences(&self.prefs);
+            self.pending_download_model = None;
+        } else {
+            self.pending_download_model = None;
         }
 
         self.stop_playback();
@@ -846,8 +990,79 @@ impl DeFormerApp {
             .unwrap_or(0);
     }
 
+    fn skip_first_run(&mut self, cx: &mut Context<Self>) {
+        self.modal = Modal::None;
+        self.download_error = None;
+        self.stage = "ready".into();
+        self.stage_message =
+            "Ready — choose a track when you are set. No model weights were downloaded.".into();
+        cx.notify();
+    }
+
+    fn start_first_run_download(&mut self, models: Vec<String>, cx: &mut Context<Self>) {
+        if self.is_busy() || self.download_active {
+            return;
+        }
+        let Some(root) = self.root_path.clone() else {
+            self.download_error = Some(
+                "Could not locate the deformer-stems backend. Set DEFORMER_STEMS_ROOT and relaunch."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(uv) = self.uv_path.clone() else {
+            self.download_error =
+                Some("Could not find uv for the bundled MLX backend.".into());
+            cx.notify();
+            return;
+        };
+        let labels = models
+            .iter()
+            .map(|model| format!("DeFormer-{}", model.to_uppercase()))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        self.download_error = None;
+        self.backend_error = None;
+        self.stderr_tail.clear();
+        self.done_summary = None;
+        self.error_message = None;
+        self.download_state = Some(FirstRunDownload {
+            bytes_downloaded: 0,
+            bytes_total: None,
+            percent: None,
+            file_index: 0,
+            file_count: 0,
+            filename: None,
+            message: format!(
+                "Preparing to download {labels} from {}...",
+                self.mlx_hf_repo
+            ),
+        });
+        self.download_active = true;
+        match spawn_download(
+            &uv,
+            &models,
+            &root,
+            &self.path_env,
+            self.project_env.as_deref(),
+            Some(&self.mlx_hf_repo),
+        ) {
+            Ok(RunningBackend { pid, rx }) => {
+                self.processes.borrow_mut().backend_pgid = Some(pid);
+                self.backend_rx = Some(rx);
+            }
+            Err(message) => {
+                self.download_active = false;
+                self.download_state = None;
+                self.download_error = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
     fn open_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_busy() || self.download_active {
             return;
         }
         self.draft = self.prefs.clone();
@@ -860,6 +1075,9 @@ impl DeFormerApp {
     }
 
     fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.download_active {
+            return;
+        }
         self.editing_hf_repo = false;
         self.modal = Modal::About;
         window.focus(&self.focus_handle);
@@ -879,6 +1097,14 @@ impl DeFormerApp {
         }
         let key = event.keystroke.key.as_str();
         if key == "escape" {
+            if self.modal == Modal::FirstRunSetup {
+                if !self.download_active {
+                    self.modal = Modal::None;
+                    self.download_error = None;
+                    cx.notify();
+                }
+                return;
+            }
             self.modal = Modal::None;
             self.editing_hf_repo = false;
             self.prefs_error = None;
@@ -1456,6 +1682,7 @@ impl DeFormerApp {
         let panel: Div = match self.modal {
             Modal::Preferences => self.render_preferences_modal(cx),
             Modal::About => self.render_about_modal(cx),
+            Modal::FirstRunSetup => self.render_first_run_modal(cx),
             Modal::None => return div().into_any_element(),
         };
         div()
@@ -1471,6 +1698,429 @@ impl DeFormerApp {
             .occlude()
             .child(panel)
             .into_any_element()
+    }
+
+    fn first_run_download_option(
+        &self,
+        index: usize,
+        title: &'static str,
+        detail: &'static str,
+        size: &'static str,
+        featured: bool,
+        models: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(("first-run-option", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(11.))
+            .bg(rgb(if featured { 0x1A2637 } else { BG_WELL }))
+            .border_1()
+            .border_color(rgb(if featured { 0x40516A } else { BORDER }))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x1E2A3C)).border_color(rgb(0x4A6285)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.start_first_run_download(models.clone(), cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(title),
+                            )
+                            .when(featured, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(0x11302D))
+                                        .border_1()
+                                        .border_color(rgb(0x1F5C55))
+                                        .text_size(px(8.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(TEAL))
+                                        .child("RECOMMENDED"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(detail),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(10.5))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(size),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(7.))
+                            .bg(rgb(ACCENT))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ACCENT_TEXT))
+                            .child("Download"),
+                    ),
+            )
+    }
+
+    fn render_first_run_modal(&self, cx: &mut Context<Self>) -> Div {
+        let body: Div = if self.download_active {
+            let state = self.download_state.as_ref();
+            let (message, overall_fraction, pct_label, bytes_line, file_line) = match state {
+                Some(state) => {
+                    let overall = if state.file_count > 0 {
+                        let pct = state.percent.unwrap_or(0.0).clamp(0.0, 100.0);
+                        ((state.file_index.saturating_sub(1) as f64 + pct / 100.0)
+                            / state.file_count as f64)
+                            .clamp(0.0, 1.0)
+                    } else if let Some(total) = state.bytes_total.filter(|total| *total > 0) {
+                        (state.bytes_downloaded as f64 / total as f64).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let bytes = match state.bytes_total {
+                        Some(total) if total > 0 => format!(
+                            "{} / {}",
+                            format_bytes(state.bytes_downloaded),
+                            format_bytes(total)
+                        ),
+                        _ => format!("{} downloaded", format_bytes(state.bytes_downloaded)),
+                    };
+                    let file = match (&state.filename, state.file_count) {
+                        (Some(name), count) if count > 0 => format!(
+                            "{} · File {} of {}",
+                            name, state.file_index, count
+                        ),
+                        (Some(name), _) => name.clone(),
+                        _ => format!("Repository: {}", self.mlx_hf_repo),
+                    };
+                    (
+                        state.message.clone(),
+                        overall as f32,
+                        format!("{}%", (overall * 100.0).round() as u32),
+                        bytes,
+                        file,
+                    )
+                }
+                None => (
+                    "Preparing download...".to_string(),
+                    0.0,
+                    "0%".to_string(),
+                    "0 B downloaded".to_string(),
+                    format!("Repository: {}", self.mlx_hf_repo),
+                ),
+            };
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child("Downloading pre-converted Apple MLX fp16 weights from Hugging Face. This one-time download is stored locally, and the workspace unlocks automatically when it finishes."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(12.))
+                        .rounded(px(11.))
+                        .bg(rgb(BG_WELL))
+                        .border_1()
+                        .border_color(rgb(0x1B2430))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().size(px(7.)).rounded_full().bg(rgb(ACCENT)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child(message),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ACCENT))
+                                        .child(pct_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(rgb(0x19222E))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(rgb(ACCENT))
+                                        .w(relative(overall_fraction.max(0.015))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.))
+                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .child(bytes_line),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.))
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child(file_line),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(TEXT_FAINT))
+                        .child(format!(
+                            "Saving to ~/.cache/deformer-stems/mlx/ · Repository: {}",
+                            self.mlx_hf_repo
+                        )),
+                )
+        } else {
+            let mut options = div().flex().flex_col().gap(px(8.));
+            if let Some(error) = &self.download_error {
+                options = options.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(DANGER_BG))
+                        .border_1()
+                        .border_color(rgb(DANGER_BORDER))
+                        .text_size(px(10.5))
+                        .text_color(rgb(DANGER_TEXT))
+                        .child(error.clone()),
+                );
+            }
+            options
+                .child(self.first_run_download_option(
+                    0,
+                    "Download DeFormer-S",
+                    "Fast · 46M parameters · 12 stems",
+                    model_download_size_label("s"),
+                    true,
+                    vec!["s".into()],
+                    cx,
+                ))
+                .child(self.first_run_download_option(
+                    1,
+                    "Download DeFormer-M",
+                    "High Quality · 152.5M parameters · 12 stems",
+                    model_download_size_label("m"),
+                    false,
+                    vec!["m".into()],
+                    cx,
+                ))
+                .child(self.first_run_download_option(
+                    2,
+                    "Download Both",
+                    "DeFormer-S + DeFormer-M saved for offline use",
+                    "~379 MB",
+                    false,
+                    vec!["s".into(), "m".into()],
+                    cx,
+                ))
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .text_size(px(9.5))
+                        .text_color(rgb(TEXT_FAINT))
+                        .child("Not sure yet? Skip for now — nothing is downloaded automatically. You can choose later, and we will always ask before downloading a missing model."),
+                )
+        };
+
+        let mut panel = div()
+            .w(px(632.))
+            .flex()
+            .flex_col()
+            .bg(rgb(0x121821))
+            .border_1()
+            .border_color(rgb(0x334155))
+            .rounded(px(16.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(20.))
+                    .py(px(16.))
+                    .bg(rgb(0x151D28))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(logo_mark(42.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(17.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child("Welcome to DeFormer Studio"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(1.5))
+                                            .rounded(px(5.))
+                                            .bg(rgb(0x273243))
+                                            .border_1()
+                                            .border_color(rgb(0x40516A))
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ACCENT))
+                                            .child("FIRST-RUN SETUP"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Choose which Apple MLX model weights to download from Hugging Face"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .px(px(20.))
+                    .py(px(16.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(format!(
+                                "DeFormer Studio runs Meta FAIR's DeFormer locally on Apple Silicon using pre-converted Apple MLX fp16 weights from Hugging Face ({}). The model weights are licensed CC-BY-NC-4.0 for non-commercial / personal use.",
+                                DEFAULT_MLX_HF_REPO
+                            )),
+                    )
+                    .child(body),
+            );
+
+        if let Some(error) = &self.download_error {
+            if self.download_active {
+                panel = panel.child(
+                    div()
+                        .mx(px(20.))
+                        .mb(px(8.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(8.))
+                        .bg(rgb(DANGER_BG))
+                        .border_1()
+                        .border_color(rgb(DANGER_BORDER))
+                        .text_size(px(10.5))
+                        .text_color(rgb(DANGER_TEXT))
+                        .child(error.clone()),
+                );
+            }
+        }
+
+        panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .px(px(20.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(9.5))
+                        .text_color(rgb(TEXT_FAINT))
+                        .child(if self.download_active {
+                            "Keep DeFormer Studio open while the weights finish downloading."
+                        } else {
+                            "Explicit opt-in · no automatic downloads · cached in ~/.cache/deformer-stems/mlx/"
+                        }),
+                )
+                .child(subtle_button(
+                    ("first-run-skip", 0),
+                    "Skip for now",
+                    !self.download_active,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.skip_first_run(cx);
+                    }),
+                )),
+        )
     }
 
     fn render_about_modal(&self, cx: &mut Context<Self>) -> Div {
@@ -2738,6 +3388,57 @@ impl DeFormerApp {
             RunPhase::Idle => "Local · no audio leaves your Mac".to_string(),
         };
 
+        let pending_prompt = self.pending_download_model.map(|pending| {
+            let prompt = format!(
+                "{} ({}) is not downloaded yet. Download from {} and separate?",
+                pending.label(),
+                model_download_size_label(pending.cli_value()),
+                self.mlx_hf_repo
+            );
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(9.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(10.))
+                .bg(rgb(0x1B160C))
+                .border_1()
+                .border_color(rgb(0x4B3B1C))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ACCENT))
+                        .child(prompt),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(7.))
+                        .child(subtle_button(
+                            ("pending-cancel", 0),
+                            "Cancel",
+                            !busy,
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.cancel_pending_download(cx);
+                            }),
+                        ))
+                        .child(primary_button(
+                            ("pending-download-separate", 1),
+                            "Download & Separate",
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.confirm_download_and_separate(cx);
+                            }),
+                        )),
+                )
+                .into_any_element()
+        });
+
         card()
             .p(px(12.))
             .gap(px(10.))
@@ -2758,6 +3459,7 @@ impl DeFormerApp {
                     ),
             )
             .child(self.render_progress_block())
+            .when_some(pending_prompt, |el, prompt| el.child(prompt))
             .when_some(self.error_message.clone(), |el, message| {
                 el.child(
                     div()

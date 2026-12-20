@@ -14,11 +14,14 @@ from typing import Any, Sequence
 from .audio import StemStats, compute_level_stats, format_summary_table, read_audio, write_audio
 from .checkpoints import (
     DEFAULT_MODEL,
+    MLX_HF_DIRECT_PRESETS,
     MODEL_PRESETS,
     checkpoint_needs_download,
+    get_cache_dir,
     get_mlx_hf_repo,
     mlx_direct_applies,
     mlx_direct_needs_download,
+    prefetch_mlx_models,
     resolve_checkpoint,
     resolve_mlx_direct_checkpoint,
 )
@@ -72,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "inputs",
-        nargs="+",
+        nargs="*",
         type=Path,
         help="One or more input audio files (.mp3, .wav, .flac, .m4a, .aiff, .ogg, ...).",
     )
@@ -167,7 +170,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help=(
             "Emit newline-delimited JSON progress events on stdout "
-            "(stage, progress, stem, done, error) for GUI clients."
+            "(stage, progress, download, stem, done, error) for GUI clients."
+        ),
+    )
+    parser.add_argument(
+        "--download-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Download pre-converted MLX fp16 weights for --model / --models from "
+            "Hugging Face into the cache, then exit (no audio input required)."
+        ),
+    )
+    parser.add_argument(
+        "--models",
+        default=None,
+        help=(
+            "Comma-separated MLX presets to download with --download-only "
+            "(e.g. 's', 'm', or 's,m' for both). Overrides --model."
         ),
     )
     return parser
@@ -182,6 +202,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error(f"--overlap must be in [0.0, 1.0), got {args.overlap}")
     if args.batch_size < 1:
         parser.error(f"--batch-size must be >= 1, got {args.batch_size}")
+    if args.models is not None and not args.download_only:
+        parser.error("--models requires --download-only")
+    args.download_model_list = []
+    if args.download_only:
+        raw_models = args.models if args.models is not None else args.model
+        requested: list[str] = []
+        for part in str(raw_models).split(","):
+            name = part.strip().lower()
+            if not name:
+                continue
+            if name not in MLX_HF_DIRECT_PRESETS:
+                parser.error(
+                    f"--download-only only supports MLX presets "
+                    f"{', '.join(MLX_HF_DIRECT_PRESETS)}; got {name!r}"
+                )
+            if name not in requested:
+                requested.append(name)
+        if not requested:
+            parser.error("--download-only requires at least one model preset (s or m)")
+        args.download_model_list = requested
+    elif not args.inputs:
+        parser.error("the following arguments are required: inputs")
     try:
         args.stem_list = parse_stems_arg(args.stems)
     except ValueError as exc:
@@ -236,6 +278,29 @@ class JsonProgressEmitter:
             }
         )
 
+    def download(
+        self,
+        model: str,
+        filename: str,
+        bytes_downloaded: int,
+        bytes_total: int | None,
+        percent: float | None,
+        file_index: int,
+        file_count: int,
+    ) -> None:
+        self.emit(
+            {
+                "event": "download",
+                "model": model,
+                "filename": filename,
+                "bytes_downloaded": int(bytes_downloaded),
+                "bytes_total": int(bytes_total) if bytes_total is not None else None,
+                "percent": _finite_or_none(percent, 2) if percent is not None else None,
+                "file_index": int(file_index),
+                "file_count": int(file_count),
+            }
+        )
+
     def stem(
         self,
         name: str,
@@ -268,6 +333,87 @@ class JsonProgressEmitter:
 
     def error(self, message: str) -> None:
         self.emit({"event": "error", "message": str(message)})
+
+
+def _run_download(args: argparse.Namespace, emitter: JsonProgressEmitter | None = None) -> None:
+    """Download selected MLX model bundles from Hugging Face into the cache."""
+    models: list[str] = list(getattr(args, "download_model_list", []) or [])
+    repo = get_mlx_hf_repo(getattr(args, "mlx_hf_repo", None))
+    repo_label = repo or "Hugging Face"
+    cache_mlx = get_cache_dir() / "mlx"
+    labels = " + ".join(f"DeFormer-{m.upper()}" for m in models)
+    started = time.perf_counter()
+
+    if emitter is not None:
+        emitter.stage(
+            "downloading",
+            f"Downloading {labels} MLX weights from {repo_label}...",
+        )
+        last_pct: dict[str, int] = {}
+
+        def _cb(model: str, filename: str, downloaded: int, total: int | None, idx: int, count: int) -> None:
+            pct = (downloaded * 100.0 / total) if total else None
+            emitter.download(model, filename, downloaded, total, pct, idx, count)
+
+    else:
+        print(f"Downloading {labels} MLX weights from {repo_label} into {cache_mlx}...")
+        last_pct = {}
+
+        def _cb(model: str, filename: str, downloaded: int, total: int | None, idx: int, count: int) -> None:
+            pct = int(downloaded * 100.0 / total) if total else None
+            if pct is None:
+                return
+            bucket = pct // 10
+            if last_pct.get(filename) != bucket:
+                last_pct[filename] = bucket
+                print(f"  {filename}: {pct:3d}% ({downloaded / (1024 * 1024):.1f} MiB)", flush=True)
+
+    files = prefetch_mlx_models(
+        models,
+        repo=repo,
+        progress_callback=_cb,
+    )
+    elapsed = time.perf_counter() - started
+    if emitter is not None:
+        emitter.done(cache_mlx, elapsed, 0, 0)
+    else:
+        total_bytes = sum(
+            f.weights_path.stat().st_size + f.config_path.stat().st_size
+            for f in files.values()
+        )
+        print(
+            f"Downloaded {len(files)} MLX model(s) ({total_bytes / (1024 * 1024):.1f} MiB total) "
+            f"to {cache_mlx} in {elapsed:.1f}s."
+        )
+
+
+def _main_download_json(args: argparse.Namespace) -> int:
+    """Run --download-only in JSON Lines mode: stdout carries only events."""
+    saved_stdout = sys.stdout
+    emitter = JsonProgressEmitter(stream=saved_stdout)
+    prev_handlers: dict[int, Any] = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.signal(sig, _raise_cancelled)
+            except (ValueError, OSError):
+                pass
+        sys.stdout = sys.stderr
+        _run_download(args, emitter)
+        return 0
+    except KeyboardInterrupt:
+        emitter.error("Cancelled")
+        return 130
+    except Exception as exc:  # noqa: BLE001 - reported as a structured JSON error event
+        emitter.error(str(exc) or exc.__class__.__name__)
+        return 1
+    finally:
+        sys.stdout = saved_stdout
+        for sig, handler in prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
 
 
 def _uses_direct_mlx(args: argparse.Namespace) -> bool:
@@ -449,6 +595,19 @@ def _main_json(
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
     args = parse_args(argv)
+
+    if args.download_only:
+        if args.json_progress:
+            return _main_download_json(args)
+        try:
+            _run_download(args, None)
+            return 0
+        except KeyboardInterrupt:
+            sys.stderr.write("Download cancelled.\n")
+            return 130
+        except Exception as exc:  # noqa: BLE001 - concise CLI error
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
 
     # Validate input paths up front before downloading/loading a large checkpoint.
     inputs = [p.expanduser() for p in args.inputs]

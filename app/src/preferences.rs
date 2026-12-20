@@ -31,6 +31,8 @@ pub struct Preferences {
     pub silence_db: f64,
     /// Hugging Face repo hosting the pre-converted MLX fp16 weights.
     pub mlx_hf_repo: String,
+    /// Explicit user opt-in before downloading model weights from Hugging Face.
+    pub download_opt_in: bool,
 }
 
 impl Default for Preferences {
@@ -43,6 +45,7 @@ impl Default for Preferences {
             auto_skip_silent: true,
             silence_db: -55.0,
             mlx_hf_repo: DEFAULT_MLX_HF_REPO.into(),
+            download_opt_in: false,
         }
     }
 }
@@ -267,6 +270,52 @@ pub fn clear_directory(path: &Path) -> Result<usize, String> {
     Ok(removed)
 }
 
+/// Display size label used in first-run setup and pre-flight confirmation prompts.
+pub fn model_download_size_label(model: &str) -> &'static str {
+    match model {
+        "s" => "~88 MB",
+        "m" => "~291 MB",
+        _ => "~379 MB",
+    }
+}
+
+/// True when `cache_dir` contains any non-empty `.safetensors` MLX model file.
+pub fn has_any_cached_mlx_model(cache_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("safetensors") {
+            return false;
+        }
+        entry.metadata().map(|meta| meta.is_file() && meta.len() > 0).unwrap_or(false)
+    })
+}
+
+/// True when the direct Hugging Face MLX bundle for `model` is fully cached locally.
+pub fn is_model_cached_mlx(cache_dir: &Path, model: &str) -> bool {
+    let weights = cache_dir.join(format!("deformer_{model}_fp16.safetensors"));
+    let config = cache_dir.join(format!("deformer_{model}.config.json"));
+    let weights_ok = weights
+        .metadata()
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false);
+    let config_ok = config
+        .metadata()
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false);
+    weights_ok && config_ok
+}
+
+/// Show the first-run opt-in screen only when the user has not opted in and no MLX weights exist.
+pub fn should_show_first_run_setup(prefs: &Preferences, cache_dir: Option<&Path>) -> bool {
+    if prefs.download_opt_in {
+        return false;
+    }
+    !cache_dir.map(has_any_cached_mlx_model).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +331,7 @@ mod tests {
         assert_eq!(value["auto_skip_silent"], true);
         assert_eq!(value["silence_db"], -55.0);
         assert_eq!(value["mlx_hf_repo"], "jasperketon3/DeFormer-MLX");
+        assert_eq!(value["download_opt_in"], false);
         assert_eq!(prefs.model_preset(), ModelPreset::Fast);
         assert_eq!(prefs.overlap_preset(), OverlapPreset::Fast);
         assert_eq!(prefs.format_preset(), OutputFormat::Wav);
@@ -304,7 +354,8 @@ mod tests {
             "default_output_folder": "  ~/Music/Stems  ",
             "auto_skip_silent": false,
             "silence_db": -60,
-            "mlx_hf_repo": "https://huggingface.co/jake/DeFormer-MLX/"
+            "mlx_hf_repo": "https://huggingface.co/jake/DeFormer-MLX/",
+            "download_opt_in": true
         }"#;
         let prefs: Preferences = serde_json::from_str(raw).unwrap();
         let prefs = prefs.sanitized();
@@ -315,6 +366,7 @@ mod tests {
         assert!(!prefs.auto_skip_silent);
         assert_eq!(prefs.silence_db, -60.0);
         assert_eq!(prefs.mlx_hf_repo, "jake/DeFormer-MLX");
+        assert!(prefs.download_opt_in);
         assert_eq!(prefs.model_preset(), ModelPreset::HighQuality);
         assert_eq!(prefs.overlap_preset(), OverlapPreset::Balanced);
         assert_eq!(prefs.format_preset(), OutputFormat::Mp3);
@@ -360,6 +412,7 @@ mod tests {
             auto_skip_silent: false,
             silence_db: -65.0,
             mlx_hf_repo: "someone/DeFormer-MLX".into(),
+            download_opt_in: true,
         };
         save_to_path(&path, &prefs).unwrap();
         assert!(path.is_file());
@@ -370,6 +423,42 @@ mod tests {
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.ends_with('\n'));
         assert!(raw.contains("\"mlx_hf_repo\": \"someone/DeFormer-MLX\""));
+        assert!(raw.contains("\"download_opt_in\": true"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn first_run_opt_in_and_model_cache_logic() {
+        let base = env::temp_dir().join(format!("deformer-opt-in-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cache = base.join("mlx");
+        fs::create_dir_all(&cache).unwrap();
+
+        let mut prefs = Preferences::default();
+        assert!(!prefs.download_opt_in);
+        assert!(should_show_first_run_setup(&prefs, Some(&cache)));
+        assert!(!has_any_cached_mlx_model(&cache));
+        assert!(!is_model_cached_mlx(&cache, "s"));
+        assert_eq!(model_download_size_label("s"), "~88 MB");
+        assert_eq!(model_download_size_label("m"), "~291 MB");
+
+        // Partial file is not a cache hit; both weights + config are required.
+        fs::write(cache.join("deformer_s_fp16.safetensors"), b"weights").unwrap();
+        assert!(has_any_cached_mlx_model(&cache));
+        assert!(!is_model_cached_mlx(&cache, "s"));
+        assert!(!should_show_first_run_setup(&prefs, Some(&cache)));
+
+        fs::write(cache.join("deformer_s.config.json"), b"{}").unwrap();
+        assert!(is_model_cached_mlx(&cache, "s"));
+        assert!(!is_model_cached_mlx(&cache, "m"));
+
+        // Explicit opt-in suppresses the first-run modal even with an empty cache.
+        prefs.download_opt_in = true;
+        let empty = base.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(!should_show_first_run_setup(&prefs, Some(&empty)));
+        assert!(should_show_first_run_setup(&Preferences::default(), Some(&empty)));
+
         let _ = fs::remove_dir_all(&base);
     }
 

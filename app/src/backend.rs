@@ -202,6 +202,29 @@ pub fn build_cli_args(opts: &SeparateOptions, project_root: &Path) -> Vec<String
     args
 }
 
+/// Arguments passed to `uv` for the opt-in model download/prefetch command.
+pub fn build_download_args(
+    models: &[String],
+    project_root: &Path,
+    mlx_hf_repo: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "run".into(),
+        "--project".into(),
+        project_root.to_string_lossy().into_owned(),
+        "deformer-stems".into(),
+        "--download-only".into(),
+        "--models".into(),
+        models.join(","),
+        "--json-progress".into(),
+    ];
+    if let Some(repo) = mlx_hf_repo.map(str::trim).filter(|repo| !repo.is_empty()) {
+        args.push("--mlx-hf-repo".into());
+        args.push(repo.to_string());
+    }
+    args
+}
+
 // ---------------------------------------------------------------------------
 // JSON progress protocol
 // ---------------------------------------------------------------------------
@@ -217,6 +240,19 @@ pub enum BackendEvent {
         window: usize,
         total_windows: usize,
         elapsed_s: f64,
+    },
+    Download {
+        model: String,
+        filename: String,
+        bytes_downloaded: u64,
+        #[serde(default)]
+        bytes_total: Option<u64>,
+        #[serde(default)]
+        percent: Option<f64>,
+        #[serde(default)]
+        file_index: usize,
+        #[serde(default)]
+        file_count: usize,
     },
     Stem {
         name: String,
@@ -606,6 +642,45 @@ pub fn spawn_backend(
     path_env: &str,
     project_env: Option<&Path>,
 ) -> Result<RunningBackend, String> {
+    let args = build_cli_args(opts, project_root);
+    spawn_uv_process(
+        uv_path,
+        &args,
+        project_root,
+        path_env,
+        project_env,
+        opts.mlx_hf_repo.as_deref(),
+    )
+}
+
+/// Spawn `uv run --project <root> deformer-stems --download-only ... --json-progress`.
+pub fn spawn_download(
+    uv_path: &Path,
+    models: &[String],
+    project_root: &Path,
+    path_env: &str,
+    project_env: Option<&Path>,
+    mlx_hf_repo: Option<&str>,
+) -> Result<RunningBackend, String> {
+    let args = build_download_args(models, project_root, mlx_hf_repo);
+    spawn_uv_process(
+        uv_path,
+        &args,
+        project_root,
+        path_env,
+        project_env,
+        mlx_hf_repo,
+    )
+}
+
+fn spawn_uv_process(
+    uv_path: &Path,
+    args: &[String],
+    project_root: &Path,
+    path_env: &str,
+    project_env: Option<&Path>,
+    explicit_repo: Option<&str>,
+) -> Result<RunningBackend, String> {
     if let Some(project_env) = project_env {
         if let Some(parent) = project_env.parent() {
             fs::create_dir_all(parent).map_err(|err| {
@@ -618,7 +693,7 @@ pub fn spawn_backend(
     }
 
     let mut cmd = Command::new(uv_path);
-    cmd.args(build_cli_args(opts, project_root));
+    cmd.args(args);
     cmd.current_dir(project_root);
     cmd.env("PATH", path_env);
     cmd.env("PYTHONUNBUFFERED", "1");
@@ -633,10 +708,9 @@ pub fn spawn_backend(
         }
     }
     let stored_repo = env::var(MLX_HF_REPO_ENV).ok();
-    let fallback_repo = opts
-        .mlx_hf_repo
-        .as_deref()
-        .filter(|repo| !repo.trim().is_empty())
+    let fallback_repo = explicit_repo
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty())
         .or(DEFAULT_MLX_HF_REPO);
     if let Some(repo) = resolve_mlx_hf_repo(stored_repo.as_deref(), fallback_repo) {
         cmd.env(MLX_HF_REPO_ENV, repo);
@@ -824,6 +898,32 @@ mod tests {
     }
 
     #[test]
+    fn download_args_request_models_repo_and_json_progress() {
+        let args = build_download_args(
+            &["s".into(), "m".into()],
+            Path::new("/repo"),
+            Some("jasperketon3/DeFormer-MLX"),
+        );
+        assert_eq!(
+            args,
+            vec![
+                "run",
+                "--project",
+                "/repo",
+                "deformer-stems",
+                "--download-only",
+                "--models",
+                "s,m",
+                "--json-progress",
+                "--mlx-hf-repo",
+                "jasperketon3/DeFormer-MLX",
+            ]
+        );
+        let minimal = build_download_args(&["s".into()], Path::new("/repo"), None);
+        assert!(!minimal.iter().any(|arg| arg == "--mlx-hf-repo"));
+    }
+
+    #[test]
     fn overlap_and_format_values() {
         assert_eq!(OverlapPreset::Fast.cli_value(), "0.25");
         assert_eq!(OverlapPreset::Balanced.cli_value(), "0.5");
@@ -898,6 +998,22 @@ mod tests {
                 elapsed_s: 88.5,
                 written: 9,
                 skipped: 3
+            })
+        );
+
+        let download = parse_progress_line(
+            r#"{"event":"download","model":"s","filename":"deformer_s_fp16.safetensors","bytes_downloaded":48863616,"bytes_total":92061312,"percent":53.08,"file_index":1,"file_count":2}"#,
+        );
+        assert_eq!(
+            download,
+            Some(BackendEvent::Download {
+                model: "s".into(),
+                filename: "deformer_s_fp16.safetensors".into(),
+                bytes_downloaded: 48863616,
+                bytes_total: Some(92061312),
+                percent: Some(53.08),
+                file_index: 1,
+                file_count: 2,
             })
         );
 
