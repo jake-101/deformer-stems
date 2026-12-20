@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "deformer-stems"
+version = "0.1.0"
+description = "Local CLI tool for Meta FAIR's DeFormer 12-stem music source separation on Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "deformer @ git+https://github.com/facebookresearch/DeFormer.git",
+    "torch>=2.6",
+    "torchaudio>=2.6",
+    "soundfile>=0.12",
+    "numpy>=1.24",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+deformer-stems = "deformer_stems.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/deformer_stems"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

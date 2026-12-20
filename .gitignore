@@ -1,9 +1,16 @@
 .venv/
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.cache/
 *.pt
+*.part
 separated/
+* - stems/
 *.wav
 *.mp3
 *.flac
+*.m4a
+*.aiff
+*.ogg
 .DS_Store
