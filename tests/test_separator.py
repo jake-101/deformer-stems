@@ -91,3 +91,56 @@ def test_managed_separator_falls_back_to_cpu_on_non_finite_mps(tmp_path):
         assert res.device_used == "cpu"
         assert res.fell_back_to_cpu is True
         assert torch.isfinite(res.stems["drums"]).all()
+
+
+def test_managed_separator_forwards_stage_and_progress_callbacks(tmp_path):
+    ckpt = tmp_path / "deformer_m.pt"
+    ckpt.write_bytes(b"stub")
+    stages: list[tuple[str, str]] = []
+    progress: list[tuple[int, int]] = []
+
+    class _FakeModel:
+        def __init__(self, device: str):
+            self.device = device
+            self.cfg = SimpleNamespace(sources=["drums"], sample_rate=44100, segment_samples=16)
+
+        def eval(self):
+            return self
+
+        def to(self, device: str):
+            self.device = device
+            return self
+
+    class _FakeProgressSeparator:
+        def __init__(self, model, overlap=0.5, batch_size=1, progress_callback=None):
+            self.progress_callback = progress_callback
+
+        def separate(self, wav, sr, stems=None):
+            if self.progress_callback is not None:
+                self.progress_callback(4, 8)
+            return {"drums": torch.zeros_like(wav)}
+
+    with (
+        mock.patch("deformer_stems.separator.mps_is_available", return_value=False),
+        mock.patch(
+            "deformer_stems.separator.load_model", side_effect=lambda p, device: _FakeModel(device)
+        ),
+        mock.patch("deformer_stems.separator.ProgressSeparator", _FakeProgressSeparator),
+    ):
+        managed = ManagedSeparator(
+            ckpt,
+            requested_device="auto",
+            requested_backend="torch",
+            verbose=False,
+            stage_callback=lambda stage, message: stages.append((stage, message)),
+        )
+        assert stages and stages[0][0] == "loading"
+        res = managed.separate(
+            torch.zeros(2, 16),
+            44100,
+            stems=["drums"],
+            progress_callback=lambda done, total: progress.append((done, total)),
+        )
+
+    assert progress == [(4, 8)]
+    assert res.backend_used == "torch"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from pathlib import Path
 from unittest import mock
 
@@ -18,6 +19,7 @@ from deformer_stems.mlx_model import (
     MLXSeparator,
     _precompute_fis_rope,
     convert_torch_state_dict,
+    has_valid_mlx_cache,
     istft_nhwc,
     load_mlx_model,
     load_weights_into_model,
@@ -180,3 +182,33 @@ def test_safetensors_cache_avoids_torch_on_second_load(tmp_path):
             assert torch.isfinite(tensor).all()
     finally:
         mx.set_default_device(prev_dev)
+
+
+def test_has_valid_mlx_cache_validates_weights_and_metadata(tmp_path):
+    ckpt = tmp_path / "deformer_s.pt"
+    ckpt.write_bytes(b"stub-checkpoint")
+    assert has_valid_mlx_cache(ckpt, cache_dir=tmp_path) is False
+
+    mlx_dir = tmp_path / "mlx"
+    mlx_dir.mkdir()
+    st = ckpt.stat()
+    weights = mlx_dir / "deformer_s.safetensors"
+    meta = mlx_dir / "deformer_s.json"
+    weights.write_bytes(b"converted")
+    meta.write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "source_size": st.st_size,
+                "source_mtime_ns": st.st_mtime_ns,
+                "config": {"sources": ["drums"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert has_valid_mlx_cache(ckpt, cache_dir=tmp_path) is True
+
+    # Any change to the source checkpoint invalidates the cache.
+    ckpt.write_bytes(b"stub-checkpoint-resized")
+    assert has_valid_mlx_cache(ckpt, cache_dir=tmp_path) is False
+    assert has_valid_mlx_cache(tmp_path / "missing.pt", cache_dir=tmp_path) is False

@@ -12,6 +12,7 @@ from deformer_stems.checkpoints import (
     CACHE_DIR_ENV,
     HF_BASE_URL,
     MODEL_PRESETS,
+    checkpoint_needs_download,
     download_file_atomic,
     get_cache_dir,
     preset_url,
@@ -144,3 +145,17 @@ def test_download_file_atomic_success_and_cleanup_on_failure(tmp_path):
 
     assert not bad_dest.exists()
     assert list(bad_dest.parent.glob("*.part")) == []
+
+
+def test_checkpoint_needs_download(tmp_path):
+    assert checkpoint_needs_download(model="s", cache_dir=tmp_path) is True
+    (tmp_path / "deformer_s.pt").write_bytes(b"weights")
+    assert checkpoint_needs_download(model="s", cache_dir=tmp_path) is False
+    # Local checkpoint paths never require a download.
+    local = tmp_path / "local.pt"
+    assert checkpoint_needs_download(ckpt=str(local), cache_dir=tmp_path) is False
+    # Remote URL checkpoints depend on the cache entry derived from the URL.
+    url = f"{HF_BASE_URL}/deformer_m.pt"
+    assert checkpoint_needs_download(ckpt=url, cache_dir=tmp_path) is True
+    (tmp_path / "deformer_m.pt").write_bytes(b"m")
+    assert checkpoint_needs_download(ckpt=url, cache_dir=tmp_path) is False

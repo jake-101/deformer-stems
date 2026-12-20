@@ -59,6 +59,26 @@ deformer-stems track1.mp3 track2.flac -o ./out --skip-silent --silence-db -60
 deformer-stems song.wav --ckpt /path/to/custom.pt
 ```
 
+### Structured JSON progress (`--json-progress`)
+
+For GUI clients and automation, `--json-progress` switches stdout to newline-delimited JSON
+(one flushed object per line; human logs stay on stderr):
+
+```bash
+deformer-stems song.mp3 --backend mlx --dtype fp16 --json-progress -o ./out
+```
+
+| Event | Example payload |
+| --- | --- |
+| `stage` | `{"event":"stage","stage":"loading","message":"Loading cached MLX weights..."}` (`downloading`, `converting`, `loading`, `decoding`, `separating`, `writing`) |
+| `progress` | `{"event":"progress","window":14,"total_windows":70,"elapsed_s":31.2}` |
+| `stem` | `{"event":"stem","name":"drums","path":"/out/drums.wav","rms_db":-12.4,"peak_db":-1.2,"skipped":false}` |
+| `done` | `{"event":"done","out_dir":"/out","elapsed_s":88.5,"written":9,"skipped":3}` |
+| `error` | `{"event":"error","message":"..."}` (also emitted as `"Cancelled"` with exit code 130 on `SIGTERM`/`SIGINT`) |
+
+Non-finite levels (silent stems) are emitted as `null` so output is strict JSON. Every event is
+flushed immediately; `SIGTERM`/`SIGINT` stop the run cleanly for Cancel buttons.
+
 ### Output directory behavior (`-o / --out`)
 
 | Inputs | `-o / --out` | Output folder per track |
@@ -101,8 +121,52 @@ Notes:
 - Slot-chunked decoding (`slot_chunk_size=2`) cuts peak decoder unified memory by ~3x (e.g., `DeFormer-S` peak dropped from `23.0 GB` to `7.39 GB`) while speeding up decode by ~32%.
 - Full-track end-to-end run on `Feeling Jamsheed.mp3` (209.2s, 48 kHz stereo) with `DeFormer-S` MLX `fp16` (`--overlap 0.25`, 70 windows) completed in **265.8s (4m 26s)** cleanly without freezing macOS.
 
+## macOS Studio App (Rust GPUI)
+
+`app/` contains **DeFormer Studio**, a lightweight native macOS desktop client written in Rust with
+Zed's [GPUI](https://crates.io/crates/gpui) that drives the Apple MLX backend through
+`--json-progress`.
+
+![DeFormer Studio](docs/deformer-studio.png)
+
+### Features
+
+- **Input:** native macOS picker (`prompt_for_paths`) and drag-and-drop (`ExternalPaths`) for `.mp3`, `.wav`, `.flac`, `.m4a`, `.aiff`, `.ogg`; shows the chosen filename, parent folder, and output folder (`<input_dir>/<track_stem> - deformer stems/` by default, with a custom output-folder picker).
+- **Controls:** `DeFormer-S` (Fast, default) / `DeFormer-M` (High Quality), overlap `0.25` / `0.50` / `0.0`, format `WAV` (default) / `FLAC` / `MP3`, auto-skip silent stems toggle (`< -55 dBFS` RMS, on by default), and 12 stem chips with `All` and `Core 4` presets.
+- **Run / Cancel / Progress:** pinned transport dock with **Separate** and **Cancel**; Cancel sends `SIGTERM` to the backend process group (and force-kills with `SIGKILL` after 2.5 s or on a second click). Live progress bar shows stage, `Window 14 / 70`, percentage, elapsed time and ETA; failures appear in an inline error banner.
+- **Results:** written stems list with RMS / peak dBFS readouts and level bars, `Play` / `Stop` quick audition via macOS `afplay` (one at a time, cleaned up on quit), per-stem `Reveal` (`open -R`) and `Open Folder` (`open`), plus the count/names of skipped silent stems.
+- **Backend invocation:** `uv run --project <root> deformer-stems --backend mlx --dtype fp16 --model s|m --overlap ... --format ... --stems ... --json-progress [-o <dir>] [--skip-silent --silence-db -55] <input>`.
+- **Backend root resolution:** (1) `DEFORMER_STEMS_ROOT` if it points at a checkout, (2) the repo compiled into the binary (`app/..`), (3) ancestors of the executable (so `dist/DeFormer.app` finds the repo beside it), (4) `~/Projects/deformer-stems`.
+- **Finder-friendly PATH:** the child process always gets `PATH` containing `/opt/homebrew/bin`, `~/.local/bin`, `/usr/local/bin`, `~/.cargo/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, and `/sbin` plus the inherited entries, so `uv` and `ffmpeg` are found even when the `.app` is opened from Finder.
+
+### Build & run
+
+```bash
+# Build the release binary and package dist/DeFormer.app (Info.plist + generated .icns)
+./scripts/build-app.sh
+open dist/DeFormer.app
+
+# Or run directly from source during development
+cargo run --release --manifest-path app/Cargo.toml
+```
+
+Notes:
+
+- GPUI `0.3.0` currently fails to compile on `rustc 1.99.1` (`gpui-macros` uses the unstable `trim_prefix_suffix` feature), so the app pins `gpui = "0.2.2"` with its `runtime_shaders` feature. Runtime shaders avoid the `xcrun metal` build-tool requirement, so Command Line Tools are enough (no full Xcode install needed).
+- `scripts/build-app.sh` compiles `app/Cargo.toml` in release mode, copies the binary to `dist/DeFormer.app/Contents/MacOS/deformer-app`, writes `Contents/Info.plist`, generates `Contents/Resources/AppIcon.icns` with `scripts/make_icon.py` + `sips` + `iconutil`, and ad-hoc signs the bundle.
+- `dist/` and `app/target/` are ignored by git.
+
+### App tests
+
+```bash
+cargo test --manifest-path app/Cargo.toml
+```
+
+Covers the NDJSON parser, CLI argument builder, output-path defaults, ETA/clock/dB formatting, PATH/root resolution, and real child-process streaming (`spawn_backend` against a fake `uv` script).
+
 ## Development & Tests
 
 ```bash
 uv run pytest
+cargo test --manifest-path app/Cargo.toml
 ```

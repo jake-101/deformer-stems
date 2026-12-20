@@ -14,3 +14,7 @@ separated/
 *.aiff
 *.ogg
 .DS_Store
+
+# Rust GPUI app build artifacts
+dist/
+app/target/

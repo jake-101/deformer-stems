@@ -158,3 +158,20 @@ def resolve_checkpoint(
         return download_file_atomic(url, dest, progress_callback=_stderr_progress(filename))
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Failed to download checkpoint from {url}: {exc}") from exc
+
+
+def checkpoint_needs_download(
+    model: str = DEFAULT_MODEL,
+    ckpt: str | None = None,
+    cache_dir: Path | None = None,
+) -> bool:
+    """Return True when resolving this checkpoint would download a file from the network."""
+    target_cache = Path(cache_dir) if cache_dir is not None else get_cache_dir()
+    if ckpt is not None:
+        if not is_url(ckpt):
+            return False
+        dest = target_cache / _url_cache_filename(ckpt)
+    else:
+        preset_url(model)  # validate the preset name
+        dest = target_cache / MODEL_PRESETS[model]
+    return not (dest.is_file() and dest.stat().st_size > 0)

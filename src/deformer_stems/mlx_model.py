@@ -754,6 +754,15 @@ def _mlx_cache_paths(ckpt_path: Path, cache_dir: Path | None = None) -> tuple[Pa
     return mlx_dir / f"{stem}.safetensors", mlx_dir / f"{stem}.json"
 
 
+def has_valid_mlx_cache(checkpoint_path: str | Path, cache_dir: Path | None = None) -> bool:
+    """Return True when a matching converted `.safetensors` + metadata cache already exists."""
+    ckpt_path = Path(checkpoint_path).expanduser().resolve()
+    if not ckpt_path.is_file():
+        return False
+    weights_path, meta_path = _mlx_cache_paths(ckpt_path, cache_dir=cache_dir)
+    return weights_path.is_file() and _cache_meta_matches(meta_path, ckpt_path)
+
+
 def _cache_meta_matches(meta_path: Path, ckpt_path: Path) -> bool:
     if not meta_path.is_file():
         return False

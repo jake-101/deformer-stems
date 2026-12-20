@@ -143,6 +143,7 @@ class ManagedSeparator:
         overlap: float = 0.5,
         batch_size: int = 1,
         verbose: bool = True,
+        stage_callback: Callable[[str, str], None] | None = None,
     ) -> None:
         if dtype not in VALID_DTYPES:
             raise ValueError(f"Unknown dtype {dtype!r}; expected one of: {', '.join(VALID_DTYPES)}")
@@ -153,6 +154,7 @@ class ManagedSeparator:
         self.overlap = overlap
         self.batch_size = batch_size
         self.verbose = verbose
+        self.stage_callback = stage_callback
 
         self.backend_used = select_backend(requested_backend, requested_device)
         self.fell_back_to_cpu = False
@@ -160,7 +162,7 @@ class ManagedSeparator:
         if self.backend_used == "mlx":
             import mlx.core as mx
 
-            from .mlx_model import load_mlx_model, resolve_mlx_dtype
+            from .mlx_model import has_valid_mlx_cache, load_mlx_model, resolve_mlx_dtype
 
             if requested_device == "cpu":
                 mx.set_default_device(mx.cpu)
@@ -170,6 +172,16 @@ class ManagedSeparator:
                 self.device_used = "mlx-gpu"
             mx_dtype = resolve_mlx_dtype(dtype)
             self.dtype_used = str(mx_dtype).split(".")[-1]
+            if has_valid_mlx_cache(self.checkpoint_path):
+                self._stage(
+                    "loading",
+                    f"Loading cached MLX weights for {self.checkpoint_path.name}...",
+                )
+            else:
+                self._stage(
+                    "converting",
+                    f"Converting {self.checkpoint_path.name} to MLX safetensors...",
+                )
             self._log(
                 f"Loading checkpoint {self.checkpoint_path.name} with MLX "
                 f"(device={self.device_used}, dtype={self.dtype_used})..."
@@ -178,7 +190,15 @@ class ManagedSeparator:
         else:
             self.device_used = select_device(requested_device)
             self.dtype_used = "fp32"
+            self._stage(
+                "loading",
+                f"Loading {self.checkpoint_path.name} with torch ({self.device_used})...",
+            )
             self.model = self._load_torch_with_fallback(self.device_used)
+
+    def _stage(self, stage: str, message: str) -> None:
+        if self.stage_callback is not None:
+            self.stage_callback(stage, message)
 
     def _log(self, message: str) -> None:
         if self.verbose:
@@ -222,8 +242,10 @@ class ManagedSeparator:
         wav: torch.Tensor,
         sample_rate: int,
         stems: Sequence[str] | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> SeparationResult:
         """Separate a waveform tensor into stems."""
+        cb = progress_callback if progress_callback is not None else self._make_progress_cb()
         if self.backend_used == "mlx":
             from .mlx_model import MLXSeparator
 
@@ -232,7 +254,7 @@ class ManagedSeparator:
                 self.model,
                 overlap=self.overlap,
                 batch_size=self.batch_size,
-                progress_callback=self._make_progress_cb(),
+                progress_callback=cb,
             )
             outputs = sep.separate(wav, sample_rate, stems)
             validate_finite_stems(outputs)
@@ -251,7 +273,7 @@ class ManagedSeparator:
                 self.model,
                 overlap=self.overlap,
                 batch_size=self.batch_size,
-                progress_callback=self._make_progress_cb(),
+                progress_callback=cb,
             )
             outputs = sep.separate(wav, sample_rate, stems)
             validate_finite_stems(outputs)
@@ -277,7 +299,7 @@ class ManagedSeparator:
                     self.model,
                     overlap=self.overlap,
                     batch_size=self.batch_size,
-                    progress_callback=self._make_progress_cb(),
+                    progress_callback=cb,
                 )
                 outputs = sep.separate(wav, sample_rate, stems)
                 validate_finite_stems(outputs)

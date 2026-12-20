@@ -1,0 +1,15 @@
+[package]
+name = "deformer-app"
+version = "0.1.0"
+edition = "2021"
+description = "Native macOS GPUI client for DeFormer 12-stem separation via Apple MLX"
+
+[dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+strip = true

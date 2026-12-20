@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import signal
 import sys
+import time
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from .audio import StemStats, compute_level_stats, format_summary_table, read_audio, write_audio
-from .checkpoints import DEFAULT_MODEL, MODEL_PRESETS, resolve_checkpoint
+from .checkpoints import (
+    DEFAULT_MODEL,
+    MODEL_PRESETS,
+    checkpoint_needs_download,
+    resolve_checkpoint,
+)
 from .separator import VALID_BACKENDS, VALID_DEVICES, VALID_DTYPES, VALID_STEMS, ManagedSeparator
 
 
@@ -139,6 +148,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=-60.0,
         help="RMS dBFS threshold used with --skip-silent.",
     )
+    parser.add_argument(
+        "--json-progress",
+        action="store_true",
+        default=False,
+        help=(
+            "Emit newline-delimited JSON progress events on stdout "
+            "(stage, progress, stem, done, error) for GUI clients."
+        ),
+    )
     return parser
 
 
@@ -158,17 +176,94 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point."""
-    args = parse_args(argv)
+class CancelledError(KeyboardInterrupt):
+    """Raised when the CLI receives SIGTERM or SIGINT during JSON progress mode."""
 
-    # Validate input paths up front before downloading/loading a large checkpoint.
-    inputs = [p.expanduser() for p in args.inputs]
-    missing = [p for p in inputs if not p.is_file()]
-    if missing:
-        for path in missing:
-            sys.stderr.write(f"Error: input file not found: {path}\n")
-        return 1
+
+def _raise_cancelled(signum: int, _frame: Any) -> None:
+    raise CancelledError(f"Received signal {signum}")
+
+
+def _finite_or_none(value: float, digits: int = 3) -> float | None:
+    """Round a float for JSON output, mapping NaN/Inf to null (strict JSON)."""
+    value = float(value)
+    return round(value, digits) if math.isfinite(value) else None
+
+
+class JsonProgressEmitter:
+    """Writes newline-delimited JSON events to a dedicated stream and flushes each line."""
+
+    def __init__(self, stream: Any | None = None) -> None:
+        self._stream = stream if stream is not None else sys.stdout
+        self._separating_started: float | None = None
+
+    def emit(self, payload: dict[str, Any]) -> None:
+        line = json.dumps(payload, separators=(",", ":"), allow_nan=False)
+        self._stream.write(line + "\n")
+        self._stream.flush()
+
+    def stage(self, stage: str, message: str) -> None:
+        self.emit({"event": "stage", "stage": stage, "message": message})
+
+    def begin_separating(self) -> None:
+        self._separating_started = time.perf_counter()
+
+    def elapsed_since_separating(self) -> float:
+        if self._separating_started is None:
+            return 0.0
+        return time.perf_counter() - self._separating_started
+
+    def progress(self, window: int, total_windows: int) -> None:
+        self.emit(
+            {
+                "event": "progress",
+                "window": int(window),
+                "total_windows": int(total_windows),
+                "elapsed_s": _finite_or_none(self.elapsed_since_separating()),
+            }
+        )
+
+    def stem(
+        self,
+        name: str,
+        path: Path | None,
+        rms_db: float,
+        peak_db: float,
+        skipped: bool,
+    ) -> None:
+        self.emit(
+            {
+                "event": "stem",
+                "name": name,
+                "path": str(path) if path is not None else None,
+                "rms_db": _finite_or_none(rms_db, 2),
+                "peak_db": _finite_or_none(peak_db, 2),
+                "skipped": bool(skipped),
+            }
+        )
+
+    def done(self, out_dir: Path, elapsed_s: float, written: int, skipped: int) -> None:
+        self.emit(
+            {
+                "event": "done",
+                "out_dir": str(out_dir),
+                "elapsed_s": _finite_or_none(elapsed_s),
+                "written": int(written),
+                "skipped": int(skipped),
+            }
+        )
+
+    def error(self, message: str) -> None:
+        self.emit({"event": "error", "message": str(message)})
+
+
+def _run_separation(
+    args: argparse.Namespace,
+    inputs: list[Path],
+    emitter: JsonProgressEmitter | None = None,
+) -> None:
+    if emitter is not None and checkpoint_needs_download(model=args.model, ckpt=args.ckpt):
+        emitter.stage("downloading", f"Downloading checkpoint for DeFormer-{args.model.upper()}...")
 
     ckpt_path = resolve_checkpoint(model=args.model, ckpt=args.ckpt)
     separator = ManagedSeparator(
@@ -178,22 +273,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         dtype=args.dtype,
         overlap=args.overlap,
         batch_size=args.batch_size,
-        verbose=True,
+        verbose=emitter is None,
+        stage_callback=emitter.stage if emitter is not None else None,
     )
 
     multi_input = len(inputs) > 1
     for input_path in inputs:
         out_dir = resolve_output_dir(input_path, args.out, multi_input=multi_input)
+        if emitter is not None:
+            emitter.stage("decoding", f"Decoding {input_path.name}...")
         wav, sample_rate = read_audio(input_path)
         duration = wav.shape[-1] / sample_rate
-        print(
-            f"\nSeparating: {input_path} "
-            f"({duration:.2f}s, {sample_rate} Hz, {wav.shape[0]} ch) -> {out_dir}"
+        if emitter is not None:
+            emitter.begin_separating()
+            emitter.stage(
+                "separating",
+                f"Separating {input_path.name} ({duration:.1f}s at {sample_rate} Hz)...",
+            )
+            progress_callback = emitter.progress
+        else:
+            progress_callback = None
+            print(
+                f"\nSeparating: {input_path} "
+                f"({duration:.2f}s, {sample_rate} Hz, {wav.shape[0]} ch) -> {out_dir}"
+            )
+
+        result = separator.separate(
+            wav, sample_rate, stems=args.stem_list, progress_callback=progress_callback
         )
 
-        result = separator.separate(wav, sample_rate, stems=args.stem_list)
-
+        if emitter is not None:
+            emitter.stage("writing", f"Writing stems to {out_dir}...")
         stats: list[StemStats] = []
+        written = 0
+        skipped = 0
         for stem_name, stem_wav in result.stems.items():
             rms_db, peak_db = compute_level_stats(stem_wav)
             if args.skip_silent and rms_db < args.silence_db:
@@ -206,6 +319,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         skipped=True,
                     )
                 )
+                skipped += 1
+                if emitter is not None:
+                    emitter.stem(stem_name, None, rms_db, peak_db, True)
                 continue
 
             out_path = out_dir / f"{stem_name}.{args.output_format}"
@@ -219,14 +335,75 @@ def main(argv: Sequence[str] | None = None) -> int:
                     skipped=False,
                 )
             )
+            written += 1
+            if emitter is not None:
+                emitter.stem(stem_name, out_path, rms_db, peak_db, False)
 
-        print(
-            f"Done in {result.elapsed_seconds:.2f}s "
-            f"(backend={result.backend_used}, device={result.device_used}, dtype={result.dtype_used}"
-            f"{', fallback from mps' if result.fell_back_to_cpu else ''}):"
-        )
-        print(format_summary_table(stats))
+        if emitter is not None:
+            emitter.done(out_dir, emitter.elapsed_since_separating(), written, skipped)
+        else:
+            print(
+                f"Done in {result.elapsed_seconds:.2f}s "
+                f"(backend={result.backend_used}, device={result.device_used}, dtype={result.dtype_used}"
+                f"{', fallback from mps' if result.fell_back_to_cpu else ''}):"
+            )
+            print(format_summary_table(stats))
 
+
+def _main_json(
+    args: argparse.Namespace,
+    inputs: list[Path],
+    missing: list[Path],
+) -> int:
+    """Run in JSON Lines mode: stdout carries only events, everything else moves to stderr."""
+    saved_stdout = sys.stdout
+    emitter = JsonProgressEmitter(stream=saved_stdout)
+    prev_handlers: dict[int, Any] = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.signal(sig, _raise_cancelled)
+            except (ValueError, OSError):
+                pass
+        # Keep stdout pure JSONL even if a dependency prints diagnostics.
+        sys.stdout = sys.stderr
+        if missing:
+            for path in missing:
+                emitter.error(f"input file not found: {path}")
+            return 1
+        _run_separation(args, inputs, emitter)
+        return 0
+    except KeyboardInterrupt:
+        emitter.error("Cancelled")
+        return 130
+    except Exception as exc:  # noqa: BLE001 - reported as a structured JSON error event
+        emitter.error(str(exc) or exc.__class__.__name__)
+        return 1
+    finally:
+        sys.stdout = saved_stdout
+        for sig, handler in prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point."""
+    args = parse_args(argv)
+
+    # Validate input paths up front before downloading/loading a large checkpoint.
+    inputs = [p.expanduser() for p in args.inputs]
+    missing = [p for p in inputs if not p.is_file()]
+    if args.json_progress:
+        return _main_json(args, inputs, missing)
+
+    if missing:
+        for path in missing:
+            sys.stderr.write(f"Error: input file not found: {path}\n")
+        return 1
+
+    _run_separation(args, inputs)
     return 0
 
 
