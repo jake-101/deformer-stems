@@ -1,18 +1,26 @@
 mod backend;
+mod preferences;
 
 use backend::{
-    augmented_path, compute_eta, default_output_dir, find_in_path, format_audio_extensions,
-    format_clock, format_db_level, is_supported_audio, level_fraction, parse_progress_line,
-    resolve_backend_root, signal_process_group, spawn_backend, staged_fraction, stem_spec,
+    augmented_path, compute_eta, default_output_dir, format_audio_extensions, format_clock,
+    format_db_level, is_supported_audio, level_fraction, parse_progress_line,
+    resolve_backend_launch, signal_process_group, spawn_backend, staged_fraction, stem_spec,
     stop_child, BackendEvent, BackendMsg, ModelPreset, OutputFormat, OverlapPreset, RunningBackend,
-    SeparateOptions, StemSpec, SILENCE_DB, STEM_COUNT, STEM_SPECS,
+    SeparateOptions, StemSpec, STEM_COUNT, STEM_SPECS,
 };
 use gpui::{
-    div, prelude::*, px, relative, rgb, size, App, Application, Bounds, ClickEvent, Context, Div,
-    ExternalPaths, FontWeight, ParentElement, PathPromptOptions, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, relative, rgb, rgba, size, AnyElement, App, Application, Bounds,
+    ClickEvent, Context, Div, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, ParentElement,
+    PathPromptOptions, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, WindowBounds, WindowOptions,
+};
+use preferences::{
+    bundled_venv_path, clear_directory, current_home, dir_size_bytes, format_bytes,
+    load_preferences, mlx_cache_dir, save_preferences, Preferences, APP_NAME, APP_VERSION,
+    DEFAULT_MLX_HF_REPO, SILENCE_DB_CHOICES,
 };
 use std::cell::RefCell;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -109,6 +117,13 @@ struct DoneSummary {
     skipped: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Modal {
+    None,
+    Preferences,
+    About,
+}
+
 struct DeFormerApp {
     input_path: Option<PathBuf>,
     custom_out_dir: Option<PathBuf>,
@@ -116,7 +131,19 @@ struct DeFormerApp {
     overlap: OverlapPreset,
     format: OutputFormat,
     skip_silent: bool,
+    silence_db: f64,
+    mlx_hf_repo: String,
     selected: [bool; STEM_COUNT],
+
+    modal: Modal,
+    prefs: Preferences,
+    draft: Preferences,
+    prefs_error: Option<String>,
+    cache_path: Option<PathBuf>,
+    cache_bytes: u64,
+    editing_hf_repo: bool,
+    focus_handle: FocusHandle,
+    project_env: Option<PathBuf>,
 
     phase: RunPhase,
     stage: String,
@@ -146,18 +173,34 @@ struct DeFormerApp {
 
 impl DeFormerApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = current_home();
         let exe = std::env::current_exe().unwrap_or_default();
         let env_root = std::env::var("DEFORMER_STEMS_ROOT").ok();
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let root_path = resolve_backend_root(
+        let path_env = augmented_path(std::env::var("PATH").ok().as_deref(), home.as_deref());
+        let launch = resolve_backend_launch(
             env_root.as_deref(),
             &exe,
             Some(manifest_dir),
             home.as_deref(),
+            &path_env,
         );
-        let path_env = augmented_path(std::env::var("PATH").ok().as_deref(), home.as_deref());
-        let uv_path = find_in_path("uv", &path_env);
+        let (root_path, uv_path, is_bundled) = match launch {
+            Some(launch) => (Some(launch.root), Some(launch.uv_path), launch.bundled),
+            None => (None, None, false),
+        };
+        let project_env = if is_bundled {
+            home.as_deref().map(bundled_venv_path)
+        } else {
+            None
+        };
+        let prefs = load_preferences();
+        let cache_path = mlx_cache_dir();
+        let cache_bytes = cache_path
+            .as_deref()
+            .map(dir_size_bytes)
+            .unwrap_or(0);
+        let focus_handle = cx.focus_handle();
 
         let processes = Rc::new(RefCell::new(Processes::default()));
 
@@ -185,11 +228,22 @@ impl DeFormerApp {
         Self {
             input_path: None,
             custom_out_dir: None,
-            model: ModelPreset::Fast,
-            overlap: OverlapPreset::Fast,
-            format: OutputFormat::Wav,
-            skip_silent: true,
+            model: prefs.model_preset(),
+            overlap: prefs.overlap_preset(),
+            format: prefs.format_preset(),
+            skip_silent: prefs.auto_skip_silent,
+            silence_db: prefs.silence_db,
+            mlx_hf_repo: prefs.mlx_hf_repo.clone(),
             selected: [true; STEM_COUNT],
+            modal: Modal::None,
+            draft: prefs.clone(),
+            prefs_error: None,
+            cache_path,
+            cache_bytes,
+            editing_hf_repo: false,
+            focus_handle,
+            project_env,
+            prefs,
             phase: RunPhase::Idle,
             stage: "ready".into(),
             stage_message: "Choose a track to begin.".into(),
@@ -225,11 +279,13 @@ impl DeFormerApp {
 
     fn effective_out_dir(&self) -> Option<PathBuf> {
         let input = self.input_path.as_ref()?;
-        Some(
-            self.custom_out_dir
-                .clone()
-                .unwrap_or_else(|| default_output_dir(input)),
-        )
+        if let Some(custom) = &self.custom_out_dir {
+            return Some(custom.clone());
+        }
+        if let Some(folder) = &self.prefs.default_output_folder {
+            return Some(expand_tilde(folder));
+        }
+        Some(default_output_dir(input))
     }
 
     fn selected_stems(&self) -> Vec<String> {
@@ -593,6 +649,15 @@ impl DeFormerApp {
         self.force_killed = false;
         self.stage = "starting".into();
         self.stage_message = "Launching Apple MLX backend…".into();
+        let first_run_setup = self
+            .project_env
+            .as_ref()
+            .map(|venv| !venv.exists())
+            .unwrap_or(false);
+        if first_run_setup {
+            self.stage = "preparing".into();
+            self.stage_message = "Preparing Apple MLX runtime (first run only)...".into();
+        }
 
         let Some(root) = self.root_path.clone() else {
             self.phase = RunPhase::Failed;
@@ -614,8 +679,7 @@ impl DeFormerApp {
         };
 
         let out_dir = self
-            .custom_out_dir
-            .clone()
+            .effective_out_dir()
             .unwrap_or_else(|| default_output_dir(&input));
         let opts = SeparateOptions {
             input,
@@ -625,10 +689,17 @@ impl DeFormerApp {
             format: self.format,
             stems,
             skip_silent: self.skip_silent,
-            silence_db: SILENCE_DB,
+            silence_db: self.silence_db,
+            mlx_hf_repo: Some(self.mlx_hf_repo.clone()),
         };
 
-        match spawn_backend(&uv, &opts, &root, &self.path_env) {
+        match spawn_backend(
+            &uv,
+            &opts,
+            &root,
+            &self.path_env,
+            self.project_env.as_deref(),
+        ) {
             Ok(RunningBackend { pid, rx }) => {
                 self.processes.borrow_mut().backend_pgid = Some(pid);
                 self.backend_rx = Some(rx);
@@ -746,6 +817,197 @@ impl DeFormerApp {
             Err(err) => self.error_message = Some(format!("Could not open folder: {err}")),
         }
     }
+
+    fn open_url(&mut self, url: &str) {
+        match Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(err) => self.error_message = Some(format!("Could not open link: {err}")),
+        }
+    }
+
+    // -- Preferences / About modal ---------------------------------------
+
+    fn refresh_cache_info(&mut self) {
+        self.cache_path = mlx_cache_dir();
+        self.cache_bytes = self
+            .cache_path
+            .as_deref()
+            .map(dir_size_bytes)
+            .unwrap_or(0);
+    }
+
+    fn open_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        self.draft = self.prefs.clone();
+        self.prefs_error = None;
+        self.editing_hf_repo = false;
+        self.refresh_cache_info();
+        self.modal = Modal::Preferences;
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_hf_repo = false;
+        self.modal = Modal::About;
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.modal = Modal::None;
+        self.editing_hf_repo = false;
+        self.prefs_error = None;
+        cx.notify();
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.modal == Modal::None {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.modal = Modal::None;
+            self.editing_hf_repo = false;
+            self.prefs_error = None;
+            cx.notify();
+            return;
+        }
+        if self.modal != Modal::Preferences || !self.editing_hf_repo {
+            return;
+        }
+        match key {
+            "backspace" => {
+                self.draft.mlx_hf_repo.pop();
+                cx.notify();
+                return;
+            }
+            "enter" | "return" | "tab" => {
+                self.editing_hf_repo = false;
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        if event.keystroke.modifiers.control
+            || event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.alt
+        {
+            return;
+        }
+        if let Some(ch) = event.keystroke.key_char.as_deref() {
+            if !ch.is_empty()
+                && ch.chars().all(|c| !c.is_control())
+                && self.draft.mlx_hf_repo.len() < 160
+            {
+                self.draft.mlx_hf_repo.push_str(ch);
+                cx.notify();
+            }
+        }
+    }
+
+    fn choose_default_output_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("Choose Default Output Folder")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(dir) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.draft.default_output_folder =
+                            Some(dir.to_string_lossy().into_owned());
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_cache_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.cache_path.clone() else {
+            self.prefs_error = Some("Could not determine the model cache folder.".into());
+            cx.notify();
+            return;
+        };
+        if !path.exists() {
+            if let Err(err) = fs::create_dir_all(&path) {
+                self.prefs_error =
+                    Some(format!("Could not create {}: {err}", path.display()));
+                cx.notify();
+                return;
+            }
+        }
+        self.open_folder(&path);
+        cx.notify();
+    }
+
+    fn clear_model_cache(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(path) = self.cache_path.clone() else {
+            return;
+        };
+        match clear_directory(&path) {
+            Ok(_) => {
+                self.prefs_error = None;
+                self.refresh_cache_info();
+            }
+            Err(err) => self.prefs_error = Some(err),
+        }
+        cx.notify();
+    }
+
+    fn apply_preferences(&mut self) {
+        self.model = self.prefs.model_preset();
+        self.overlap = self.prefs.overlap_preset();
+        self.format = self.prefs.format_preset();
+        self.skip_silent = self.prefs.auto_skip_silent;
+        self.silence_db = self.prefs.silence_db;
+        self.mlx_hf_repo = self.prefs.mlx_hf_repo.clone();
+        self.custom_out_dir = None;
+    }
+
+    fn save_prefs_draft(&mut self, cx: &mut Context<Self>) {
+        let next = self.draft.clone().sanitized();
+        match save_preferences(&next) {
+            Ok(_) => {
+                self.prefs = next;
+                self.apply_preferences();
+                self.draft = self.prefs.clone();
+                self.modal = Modal::None;
+                self.editing_hf_repo = false;
+                self.prefs_error = None;
+                self.error_message = None;
+            }
+            Err(err) => {
+                self.prefs_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl gpui::Focusable for DeFormerApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -765,6 +1027,25 @@ fn card() -> Div {
 
 fn divider() -> Div {
     div().w_full().h(px(1.)).bg(rgb(BORDER))
+}
+
+fn preferences_file_path() -> PathBuf {
+    match current_home() {
+        Some(home) => preferences::preferences_path(&home),
+        None => PathBuf::from("preferences.json"),
+    }
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return current_home().unwrap_or_else(|| PathBuf::from(raw));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = current_home() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
 }
 
 fn pretty_path(path: &Path) -> String {
@@ -930,6 +1211,37 @@ fn subtle_button(
         )
 }
 
+fn primary_button(
+    id: (&'static str, usize),
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(px(32.))
+        .px(px(15.))
+        .rounded(px(9.))
+        .bg(rgb(ACCENT))
+        .border_1()
+        .border_color(rgb(ACCENT))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+        .active(|s| s.bg(rgb(ACCENT_ACTIVE)))
+        .on_click(on_click)
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(ACCENT_TEXT))
+                .child(label),
+        )
+}
+
 fn setting_row(label: &'static str, hint: &'static str, control: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
@@ -967,6 +1279,7 @@ fn stage_label(stage: &str, phase: RunPhase) -> String {
         RunPhase::Cancelled => "Cancelled".to_string(),
         RunPhase::Running | RunPhase::Cancelling => match stage {
             "starting" => "Launching MLX engine".to_string(),
+            "preparing" => "Preparing Apple MLX runtime".to_string(),
             "downloading" => "Downloading checkpoint".to_string(),
             "converting" => "Converting weights to MLX".to_string(),
             "loading" => "Loading MLX model".to_string(),
@@ -986,13 +1299,23 @@ fn stage_label(stage: &str, phase: RunPhase) -> String {
 
 impl Render for DeFormerApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let modal_overlay = if self.modal != Modal::None {
+            Some(self.render_modal(cx))
+        } else {
+            None
+        };
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(BG_ROOT))
             .text_color(rgb(TEXT_PRIMARY))
             .font_family(".SystemUIFont")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                this.handle_key_down(event, cx);
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_drop(paths);
                 cx.notify();
@@ -1037,12 +1360,14 @@ impl Render for DeFormerApp {
                     .border_color(rgb(0x1B2431))
                     .child(self.render_action_card(cx)),
             )
+            .when_some(modal_overlay, |el, overlay| el.child(overlay))
     }
 }
 
 impl DeFormerApp {
-    fn render_header(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let backend_ok = self.root_path.is_some() && self.uv_path.is_some();
+        let busy = self.is_busy();
         div()
             .w_full()
             .flex()
@@ -1075,7 +1400,9 @@ impl DeFormerApp {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child("12-stem source separation · Apple MLX on-device"),
+                                    .child(format!(
+                                        "v{APP_VERSION} · 12-stem source separation · Apple MLX on-device"
+                                    )),
                             ),
                     ),
             )
@@ -1084,7 +1411,23 @@ impl DeFormerApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(7.))
+                    .child(subtle_button(
+                        ("open-prefs", 0),
+                        "Preferences",
+                        !busy,
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_preferences(window, cx);
+                        }),
+                    ))
+                    .child(subtle_button(
+                        ("open-about", 1),
+                        "About",
+                        true,
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_about(window, cx);
+                        }),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1109,6 +1452,685 @@ impl DeFormerApp {
             )
     }
 
+    fn render_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let panel: Div = match self.modal {
+            Modal::Preferences => self.render_preferences_modal(cx),
+            Modal::About => self.render_about_modal(cx),
+            Modal::None => return div().into_any_element(),
+        };
+        div()
+            .id("modal-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x04070BDB))
+            .occlude()
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn render_about_modal(&self, cx: &mut Context<Self>) -> Div {
+        let links: [(&str, &str, &str); 4] = [
+            (
+                "GitHub",
+                "github.com/jake-101/deformer-stems",
+                "https://github.com/jake-101/deformer-stems",
+            ),
+            (
+                "MLX Weights",
+                "huggingface.co/jasperketon3/DeFormer-MLX",
+                "https://huggingface.co/jasperketon3/DeFormer-MLX",
+            ),
+            (
+                "Upstream DeFormer",
+                "github.com/facebookresearch/DeFormer",
+                "https://github.com/facebookresearch/DeFormer",
+            ),
+            (
+                "Paper",
+                "arxiv.org/pdf/2612.27220",
+                "https://arxiv.org/pdf/2612.27220",
+            ),
+        ];
+
+        div()
+            .w(px(568.))
+            .flex()
+            .flex_col()
+            .bg(rgb(0x121821))
+            .border_1()
+            .border_color(rgb(0x334155))
+            .rounded(px(16.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(20.))
+                    .py(px(16.))
+                    .bg(rgb(0x151D28))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(logo_mark(42.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(18.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(APP_NAME),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(1.5))
+                                            .rounded(px(5.))
+                                            .bg(rgb(0x273243))
+                                            .border_1()
+                                            .border_color(rgb(0x40516A))
+                                            .font_family("Menlo")
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ACCENT))
+                                            .child(format!("v{APP_VERSION}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Apple Silicon MLX on-device 12-stem source separation"),
+                            ),
+                    )
+                    .child(subtle_button(
+                        ("about-close", 0),
+                        "Close",
+                        true,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.close_modal(cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .px(px(20.))
+                    .py(px(16.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(
+                                "Runs Meta FAIR's DeFormer natively on Apple Silicon with Apple MLX fp16 — no PyTorch, no Homebrew, and your audio never leaves this Mac.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("LINKS"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .children(links.into_iter().enumerate().map(|(idx, (label, shown, url))| {
+                                div()
+                                    .id(("about-link", idx))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.))
+                                    .px(px(11.))
+                                    .py(px(8.))
+                                    .rounded(px(9.))
+                                    .bg(rgb(BG_WELL))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x16202C)).border_color(rgb(0x44546B)))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.open_url(url);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_size(px(10.))
+                                            .text_color(rgb(ACCENT))
+                                            .child(format!("{shown} ↗")),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(10.))
+                            .bg(rgb(0x1B160C))
+                            .border_1()
+                            .border_color(rgb(0x4B3B1C))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ACCENT))
+                                    .child("CC-BY-NC-4.0 · Non-commercial attribution"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .child(
+                                        "DeFormer model architecture and research by Or Tal and Yossi Adi (Meta FAIR). The Apple MLX port, converted MLX weights, and DeFormer Studio are adapted from Meta FAIR's DeFormer and licensed under Creative Commons Attribution-NonCommercial 4.0 International (CC-BY-NC-4.0). Non-commercial use only.",
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .px(px(20.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(9.5))
+                            .text_color(rgb(TEXT_FAINT))
+                            .child(format!("DeFormer Studio v{APP_VERSION} · macOS · Apple Silicon")),
+                    )
+                    .child(primary_button(
+                        ("about-done", 1),
+                        "Close",
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.close_modal(cx);
+                        }),
+                    )),
+            )
+    }
+
+    fn render_preferences_modal(&self, cx: &mut Context<Self>) -> Div {
+        let draft = &self.draft;
+
+        let model_control = div()
+            .flex()
+            .flex_row()
+            .gap(px(4.))
+            .p(px(3.))
+            .rounded(px(11.))
+            .bg(rgb(BG_WELL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .children([ModelPreset::Fast, ModelPreset::HighQuality].into_iter().map(|preset| {
+                let value = preset.cli_value();
+                let active = draft.default_model == value;
+                let idx = if preset == ModelPreset::Fast { 0 } else { 1 };
+                segment_button(
+                    ("pref-model", idx),
+                    active,
+                    preset.label(),
+                    Some(preset.detail()),
+                    Some(146.),
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.draft.default_model = value.to_string();
+                        cx.notify();
+                    }),
+                )
+            }));
+
+        let overlap_control = div()
+            .flex()
+            .flex_row()
+            .gap(px(4.))
+            .p(px(3.))
+            .rounded(px(11.))
+            .bg(rgb(BG_WELL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .children(
+                [OverlapPreset::Fast, OverlapPreset::Balanced, OverlapPreset::Draft]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, preset)| {
+                        let value = preset.cli_value().parse::<f64>().unwrap_or(0.25);
+                        let active = (draft.default_overlap - value).abs() < 1e-6;
+                        segment_button(
+                            ("pref-overlap", idx),
+                            active,
+                            preset.label(),
+                            Some(preset.detail()),
+                            Some(98.),
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.draft.default_overlap = value;
+                                cx.notify();
+                            }),
+                        )
+                    }),
+            );
+
+        let format_control = div()
+            .flex()
+            .flex_row()
+            .gap(px(4.))
+            .p(px(3.))
+            .rounded(px(11.))
+            .bg(rgb(BG_WELL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .children(
+                [OutputFormat::Wav, OutputFormat::Flac, OutputFormat::Mp3]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, format)| {
+                        let value = format.cli_value();
+                        let active = draft.default_format == value;
+                        segment_button(
+                            ("pref-format", idx),
+                            active,
+                            format.label(),
+                            None,
+                            Some(62.),
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.draft.default_format = value.to_string();
+                                cx.notify();
+                            }),
+                        )
+                    }),
+            );
+
+        let out_folder_label = draft
+            .default_output_folder
+            .as_deref()
+            .map(|raw| pretty_path(&expand_tilde(raw)))
+            .unwrap_or_else(|| "Next to input file".to_string());
+        let out_folder_control = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w(px(176.))
+                    .truncate()
+                    .text_size(px(10.5))
+                    .font_family("Menlo")
+                    .text_color(rgb(if draft.default_output_folder.is_some() {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    }))
+                    .child(out_folder_label),
+            )
+            .child(subtle_button(
+                ("pref-out-choose", 0),
+                "Choose…",
+                true,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.choose_default_output_folder(window, cx);
+                }),
+            ))
+            .child(subtle_button(
+                ("pref-out-reset", 1),
+                "Reset",
+                draft.default_output_folder.is_some(),
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.draft.default_output_folder = None;
+                    cx.notify();
+                }),
+            ));
+
+        let silence_control = div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if draft.auto_skip_silent { ACCENT } else { TEXT_MUTED }))
+                            .child(if draft.auto_skip_silent { "On" } else { "Off" }),
+                    )
+                    .child(toggle_switch(
+                        ("pref-skip", 0),
+                        draft.auto_skip_silent,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.draft.auto_skip_silent = !this.draft.auto_skip_silent;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.))
+                    .p(px(3.))
+                    .rounded(px(10.))
+                    .bg(rgb(BG_WELL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .children(SILENCE_DB_CHOICES.into_iter().enumerate().map(|(idx, db)| {
+                        let active = (draft.silence_db - db).abs() < 0.01;
+                        segment_button(
+                            ("pref-silence", idx),
+                            active,
+                            format!("{db:.0} dBFS"),
+                            None,
+                            Some(80.),
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.draft.silence_db = db;
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            );
+
+        let hf_repo_display = if draft.mlx_hf_repo.is_empty() {
+            " ".to_string()
+        } else {
+            draft.mlx_hf_repo.clone()
+        };
+        let hf_control = div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id(("pref-hf-field", 0usize))
+                            .w(px(238.))
+                            .px(px(9.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .bg(rgb(BG_WELL))
+                            .border_1()
+                            .border_color(rgb(if self.editing_hf_repo {
+                                ACCENT
+                            } else {
+                                BORDER_STRONG
+                            }))
+                            .font_family("Menlo")
+                            .text_size(px(10.))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(rgb(0x4C6180)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.editing_hf_repo = true;
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            }))
+                            .child(format!(
+                                "{}{}",
+                                hf_repo_display,
+                                if self.editing_hf_repo { "▏" } else { "" }
+                            )),
+                    )
+                    .child(subtle_button(
+                        ("pref-hf-reset", 0),
+                        "Reset",
+                        true,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.draft.mlx_hf_repo = DEFAULT_MLX_HF_REPO.to_string();
+                            this.editing_hf_repo = false;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(9.))
+                    .text_color(rgb(if self.editing_hf_repo { ACCENT } else { TEXT_FAINT }))
+                    .child(if self.editing_hf_repo {
+                        "Type to edit · Enter to finish"
+                    } else {
+                        "Click field to edit · passed via --mlx-hf-repo / DEFORMER_MLX_HF_REPO"
+                    }),
+            );
+
+        let cache_present = self
+            .cache_path
+            .as_ref()
+            .map(|path| path.exists())
+            .unwrap_or(false);
+        let cache_control = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(10.5))
+                    .text_color(rgb(if self.cache_bytes > 0 {
+                        TEXT_SECONDARY
+                    } else {
+                        TEXT_MUTED
+                    }))
+                    .child(format_bytes(self.cache_bytes)),
+            )
+            .child(subtle_button(
+                ("pref-cache-open", 0),
+                "Open Cache Folder",
+                true,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_cache_folder(cx);
+                }),
+            ))
+            .child(subtle_button(
+                ("pref-cache-clear", 1),
+                "Clear Cache",
+                cache_present || self.cache_bytes > 0,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.clear_model_cache(cx);
+                }),
+            ));
+
+        let mut panel = div()
+            .w(px(612.))
+            .flex()
+            .flex_col()
+            .bg(rgb(0x121821))
+            .border_1()
+            .border_color(rgb(0x334155))
+            .rounded(px(16.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(20.))
+                    .py(px(14.))
+                    .bg(rgb(0x151D28))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(15.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Preferences"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format!(
+                                        "Active defaults · persisted in {}",
+                                        pretty_path(&preferences_file_path())
+                                    )),
+                            ),
+                    )
+                    .child(subtle_button(
+                        ("pref-close", 0),
+                        "Close",
+                        true,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.close_modal(cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .px(px(18.))
+                    .py(px(12.))
+                    .child(setting_row(
+                        "Default Model",
+                        "DeFormer-S (Fast) or DeFormer-M (High Quality)",
+                        model_control,
+                    ))
+                    .child(divider())
+                    .child(setting_row(
+                        "Default Overlap",
+                        "Window overlap — lower is faster",
+                        overlap_control,
+                    ))
+                    .child(divider())
+                    .child(setting_row(
+                        "Default Format",
+                        "Output file encoding",
+                        format_control,
+                    ))
+                    .child(divider())
+                    .child(setting_row(
+                        "Default Output Folder",
+                        "Fixed directory · blank = next to input file",
+                        out_folder_control,
+                    ))
+                    .child(divider())
+                    .child(setting_row(
+                        "Auto-Skip Silent Stems",
+                        "Skip stems below the chosen RMS threshold",
+                        silence_control,
+                    ))
+                    .child(divider())
+                    .child(setting_row(
+                        "Hugging Face MLX Repo",
+                        "Pre-converted fp16 MLX weights source",
+                        hf_control,
+                    ))
+                    .child(divider())
+                    .child(setting_row(
+                        "Model Cache",
+                        "~/.cache/deformer-stems/mlx/",
+                        cache_control,
+                    )),
+            );
+
+        if let Some(err) = &self.prefs_error {
+            panel = panel.child(
+                div()
+                    .mx(px(18.))
+                    .mb(px(8.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .bg(rgb(DANGER_BG))
+                    .border_1()
+                    .border_color(rgb(DANGER_BORDER))
+                    .text_size(px(10.5))
+                    .text_color(rgb(DANGER_TEXT))
+                    .child(err.clone()),
+            );
+        }
+
+        panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .px(px(18.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(9.5))
+                        .text_color(rgb(TEXT_FAINT))
+                        .child("Saving applies these defaults immediately and keeps them across restarts."),
+                )
+                .child(subtle_button(
+                    ("pref-cancel", 0),
+                    "Cancel",
+                    true,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.close_modal(cx);
+                    }),
+                ))
+                .child(primary_button(
+                    ("pref-save", 1),
+                    "Save Preferences",
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.save_prefs_draft(cx);
+                    }),
+                )),
+        )
+    }
+
     fn render_input_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
         if let Some(input) = self.input_path.clone() {
@@ -1124,7 +2146,8 @@ impl DeFormerApp {
             let out_dir = self
                 .effective_out_dir()
                 .unwrap_or_else(|| default_output_dir(&input));
-            let is_custom = self.custom_out_dir.is_some();
+            let has_custom = self.custom_out_dir.is_some();
+            let is_custom = has_custom || self.prefs.default_output_folder.is_some();
 
             card()
                 .p(px(14.))
@@ -1243,7 +2266,7 @@ impl DeFormerApp {
                                         .truncate()
                                         .child(pretty_path(&out_dir)),
                                 )
-                                .when(is_custom, |el| {
+                                .when(has_custom, |el| {
                                     el.child(
                                         div()
                                             .id(("reset-out", 0usize))
@@ -1437,7 +2460,7 @@ impl DeFormerApp {
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(if self.skip_silent { ACCENT } else { TEXT_MUTED }))
-                    .child(format!("skip < {SILENCE_DB:.0} dBFS")),
+                    .child(format!("skip < {:.0} dBFS", self.silence_db)),
             )
             .child(toggle_switch(
                 ("skip-silent", 0),
@@ -2304,7 +3327,9 @@ impl DeFormerApp {
                 div()
                     .text_size(px(10.))
                     .text_color(rgb(TEXT_FAINT))
-                    .child("Audio is processed locally with Apple MLX fp16 · nothing is uploaded"),
+                    .child(format!(
+                        "DeFormer Studio v{APP_VERSION} · Audio is processed locally with Apple MLX fp16 · nothing is uploaded"
+                    )),
             )
             .child(
                 div()

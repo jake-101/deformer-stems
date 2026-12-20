@@ -974,27 +974,53 @@ class MLXSeparator:
         sample_rate: int | None = None,
         stems: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Separate `[C, N]` (torch.Tensor or np.ndarray) -> `{name: torch.Tensor [C, N]}`."""
-        import torch
-        import torchaudio
+        """Separate `[C, N]` (torch.Tensor or np.ndarray) -> `{name: tensor/array [C, N]}`.
+
+        Returns PyTorch tensors when `wav` is a torch tensor (full dev checkout) and
+        NumPy arrays otherwise, so the lean MLX-only bundle never imports PyTorch.
+        """
+        is_torch = False
+        try:
+            import torch
+
+            is_torch = isinstance(wav, torch.Tensor)
+        except Exception:
+            torch = None
 
         sr = int(sample_rate or self.cfg.sample_rate)
-        wav_t = wav.detach().float().cpu() if isinstance(wav, torch.Tensor) else torch.from_numpy(np.asarray(wav, dtype=np.float32))
-        wav_t = wav_t.reshape(-1, wav_t.shape[-1])
-        if wav_t.shape[0] == 1 and self.cfg.audio_channels == 2:
-            wav_t = wav_t.repeat(2, 1)
-        n_in = wav_t.shape[-1]
+        if is_torch:
+            wav_np = wav.detach().float().cpu().numpy()
+        else:
+            wav_np = np.asarray(wav, dtype=np.float32)
+        wav_np = np.ascontiguousarray(wav_np.reshape(-1, wav_np.shape[-1]))
+        if wav_np.shape[0] == 1 and self.cfg.audio_channels == 2:
+            wav_np = np.repeat(wav_np, 2, axis=0)
+        n_in = wav_np.shape[-1]
         if sr != self.cfg.sample_rate:
-            wav_t = torchaudio.functional.resample(wav_t, sr, self.cfg.sample_rate)
+            wav_np = _resample_array(wav_np, sr, self.cfg.sample_rate)
 
-        out_np = self.separate_array(wav_t.numpy())  # [K, C, N']
-        out_t = torch.from_numpy(out_np)
+        out_np = self.separate_array(wav_np)  # [K, C, N']
 
         names = list(stems or self.cfg.sources)
-        result: dict[str, torch.Tensor] = {}
+        result: dict[str, Any] = {}
         for name in names:
-            sig = out_t[self.cfg.sources.index(name)]
+            sig = out_np[self.cfg.sources.index(name)]
             if sr != self.cfg.sample_rate:
-                sig = torchaudio.functional.resample(sig, self.cfg.sample_rate, sr)
-            result[name] = sig[..., :n_in].contiguous()
+                sig = _resample_array(sig, self.cfg.sample_rate, sr)
+            sig = np.ascontiguousarray(sig[..., :n_in], dtype=np.float32)
+            result[name] = torch.from_numpy(sig) if is_torch else sig
         return result
+
+
+def _resample_array(wav: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    """Resample `[C, N]` float32 audio with linear interpolation (no torch/torchaudio)."""
+    if orig_sr == target_sr or wav.shape[-1] == 0:
+        return np.asarray(wav, dtype=np.float32)
+    n_in = wav.shape[-1]
+    n_out = max(1, int(round(n_in * float(target_sr) / float(orig_sr))))
+    old_x = np.arange(n_in, dtype=np.float64)
+    new_x = np.linspace(0.0, float(n_in - 1), n_out, dtype=np.float64)
+    out = np.empty((wav.shape[0], n_out), dtype=np.float32)
+    for ch in range(wav.shape[0]):
+        out[ch] = np.interp(new_x, old_x, np.asarray(wav[ch], dtype=np.float64)).astype(np.float32)
+    return out

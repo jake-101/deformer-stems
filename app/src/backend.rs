@@ -44,6 +44,7 @@ pub const STEM_SPECS: [StemSpec; 12] = [
 ];
 
 pub const STEM_COUNT: usize = STEM_SPECS.len();
+#[allow(dead_code)]
 pub const SILENCE_DB: f64 = -55.0;
 
 pub fn stem_spec(cli_name: &str) -> Option<StemSpec> {
@@ -147,6 +148,7 @@ pub struct SeparateOptions {
     pub stems: Vec<String>,
     pub skip_silent: bool,
     pub silence_db: f64,
+    pub mlx_hf_repo: Option<String>,
 }
 
 /// Default output folder: `<input_parent>/<track_stem> - deformer stems`.
@@ -186,6 +188,15 @@ pub fn build_cli_args(opts: &SeparateOptions, project_root: &Path) -> Vec<String
         args.push("--skip-silent".into());
         args.push("--silence-db".into());
         args.push(format!("{}", opts.silence_db));
+    }
+    if let Some(repo) = opts
+        .mlx_hf_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty())
+    {
+        args.push("--mlx-hf-repo".into());
+        args.push(repo.to_string());
     }
     args.push(opts.input.to_string_lossy().into_owned());
     args
@@ -313,12 +324,19 @@ pub fn is_supported_audio(path: &Path) -> bool {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .as_deref(),
-        Some("mp3") | Some("wav") | Some("flac") | Some("m4a") | Some("aiff") | Some("ogg")
+        Some("mp3")
+            | Some("wav")
+            | Some("flac")
+            | Some("m4a")
+            | Some("aac")
+            | Some("aiff")
+            | Some("caf")
+            | Some("ogg")
     )
 }
 
 pub fn format_audio_extensions() -> &'static str {
-    "MP3 · WAV · FLAC · M4A · AIFF · OGG"
+    "MP3 · WAV · FLAC · M4A · AAC · AIFF · CAF · OGG"
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +377,102 @@ pub fn is_valid_project_root(path: &Path) -> bool {
 
 fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Executable regular file check (mirrors the PATH lookup used for `uv`).
+pub fn is_executable_file(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => meta.is_file() && meta.permissions().mode() & 0o111 != 0,
+        Err(_) => false,
+    }
+}
+
+/// `Contents/Resources` directory for `.../DeFormer.app/Contents/MacOS/deformer-app`.
+pub fn bundle_resources_dir(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let resources = contents_dir.join("Resources");
+    if resources.join("backend").is_dir() || resources.join("bin").is_dir() {
+        Some(resources)
+    } else {
+        None
+    }
+}
+
+/// Bundled `Contents/Resources/backend` project root inside a packaged `.app`.
+pub fn bundled_backend_root(exe_path: &Path) -> Option<PathBuf> {
+    let backend = bundle_resources_dir(exe_path)?.join("backend");
+    if is_valid_project_root(&backend) {
+        Some(canonical(&backend))
+    } else {
+        None
+    }
+}
+
+/// Bundled `Contents/Resources/bin/uv` inside a packaged `.app`.
+pub fn bundled_uv_path(exe_path: &Path) -> Option<PathBuf> {
+    let uv = bundle_resources_dir(exe_path)?.join("bin").join("uv");
+    if is_executable_file(&uv) {
+        Some(uv)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackendLaunch {
+    pub root: PathBuf,
+    pub uv_path: PathBuf,
+    pub bundled: bool,
+}
+
+/// Resolve backend project root + `uv` binary.
+///
+/// Priority:
+/// 1. `DEFORMER_STEMS_ROOT` env override (local checkout)
+/// 2. Bundled `DeFormer.app/Contents/Resources/backend` + `Resources/bin/uv`
+/// 3. Local dev checkout fallback (`cargo run` from source) + `uv` on PATH
+pub fn resolve_backend_launch(
+    env_override: Option<&str>,
+    exe_path: &Path,
+    manifest_dir: Option<&Path>,
+    home: Option<&Path>,
+    path_env: &str,
+) -> Option<BackendLaunch> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if is_valid_project_root(&candidate) {
+                let uv_path = bundled_uv_path(exe_path)
+                    .or_else(|| find_in_path("uv", path_env))?;
+                return Some(BackendLaunch {
+                    root: canonical(&candidate),
+                    uv_path,
+                    bundled: false,
+                });
+            }
+        }
+    }
+
+    if let (Some(root), Some(uv_path)) = (bundled_backend_root(exe_path), bundled_uv_path(exe_path)) {
+        return Some(BackendLaunch {
+            root,
+            uv_path,
+            bundled: true,
+        });
+    }
+
+    let root = resolve_backend_root(None, exe_path, manifest_dir, home)?;
+    let uv_path = find_in_path("uv", path_env)?;
+    Some(BackendLaunch {
+        root,
+        uv_path,
+        bundled: false,
+    })
 }
 
 /// Resolve the `deformer-stems` repo root.
@@ -490,15 +604,41 @@ pub fn spawn_backend(
     opts: &SeparateOptions,
     project_root: &Path,
     path_env: &str,
+    project_env: Option<&Path>,
 ) -> Result<RunningBackend, String> {
+    if let Some(project_env) = project_env {
+        if let Some(parent) = project_env.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "Could not create app support folder {}: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
     let mut cmd = Command::new(uv_path);
     cmd.args(build_cli_args(opts, project_root));
     cmd.current_dir(project_root);
     cmd.env("PATH", path_env);
     cmd.env("PYTHONUNBUFFERED", "1");
     cmd.env_remove("PYTHONHOME");
+    if let Some(project_env) = project_env {
+        // Bundled `.app` mode: keep the app bundle immutable and install the tiny
+        // Python + MLX runtime into ~/Library/Application Support/DeFormer Studio/venv.
+        cmd.env("UV_PROJECT_ENVIRONMENT", project_env);
+        cmd.env("UV_NO_PROGRESS", "1");
+        if project_root.join("uv.lock").is_file() {
+            cmd.env("UV_FROZEN", "1");
+        }
+    }
     let stored_repo = env::var(MLX_HF_REPO_ENV).ok();
-    if let Some(repo) = resolve_mlx_hf_repo(stored_repo.as_deref(), DEFAULT_MLX_HF_REPO) {
+    let fallback_repo = opts
+        .mlx_hf_repo
+        .as_deref()
+        .filter(|repo| !repo.trim().is_empty())
+        .or(DEFAULT_MLX_HF_REPO);
+    if let Some(repo) = resolve_mlx_hf_repo(stored_repo.as_deref(), fallback_repo) {
         cmd.env(MLX_HF_REPO_ENV, repo);
     }
     cmd.stdin(Stdio::null());
@@ -594,6 +734,7 @@ mod tests {
             stems: vec!["drums".into(), "bass".into(), "vocals".into(), "keys".into()],
             skip_silent: true,
             silence_db: SILENCE_DB,
+            mlx_hf_repo: Some("jasperketon3/DeFormer-MLX".into()),
         }
     }
 
@@ -659,6 +800,7 @@ mod tests {
             "--model", "s", "--overlap", "0.25", "--format", "wav", "--stems",
             "drums,bass,vocals,keys", "--json-progress", "-o",
             "/music/My Track - deformer stems", "--skip-silent", "--silence-db", "-55",
+            "--mlx-hf-repo", "jasperketon3/DeFormer-MLX",
             "/music/My Track.mp3",
         ];
         assert_eq!(args, expected_prefix);
@@ -819,7 +961,9 @@ mod tests {
 
     #[test]
     fn supported_audio_extensions() {
-        for name in ["a.mp3", "b.WAV", "c.flac", "d.m4a", "e.aiff", "f.ogg"] {
+        for name in [
+            "a.mp3", "b.WAV", "c.flac", "d.m4a", "e.aac", "f.aiff", "g.caf", "h.ogg",
+        ] {
             assert!(is_supported_audio(Path::new(name)), "{name}");
         }
         assert!(!is_supported_audio(Path::new("notes.txt")));
@@ -912,6 +1056,66 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn resolve_launch_prefers_env_then_bundle_then_dev() {
+        let base = env::temp_dir().join(format!("deformer-launch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Fake app bundle: DeFormer.app/Contents/{MacOS,Resources/{backend,bin}}
+        let app = base.join("DeFormer.app");
+        let macos = app.join("Contents/MacOS");
+        let resources = app.join("Contents/Resources");
+        let backend = resources.join("backend");
+        fs::create_dir_all(&macos).unwrap();
+        fs::create_dir_all(backend.join("src/deformer_stems")).unwrap();
+        fs::create_dir_all(resources.join("bin")).unwrap();
+        fs::write(backend.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+        fs::write(backend.join("src/deformer_stems/cli.py"), "# stub\n").unwrap();
+        let bundled_uv = resources.join("bin/uv");
+        fs::write(&bundled_uv, b"#!/bin/sh\n").unwrap();
+        let mut perms = fs::metadata(&bundled_uv).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bundled_uv, perms).unwrap();
+        let exe = macos.join("deformer-app");
+
+        let launched = resolve_backend_launch(None, &exe, Some(Path::new("/nonexistent/app")), None, "/usr/bin:/bin").unwrap();
+        assert_eq!(launched.root, canonical(&backend));
+        assert_eq!(launched.uv_path, bundled_uv);
+        assert!(launched.bundled);
+
+        let env_repo = fake_checkout(&base.join("env"));
+        let launched_env = resolve_backend_launch(
+            Some(env_repo.to_str().unwrap()),
+            &exe,
+            None,
+            None,
+            "/usr/bin:/bin",
+        )
+        .unwrap();
+        assert_eq!(launched_env.root, canonical(&env_repo));
+        assert!(!launched_env.bundled);
+
+        // Dev fallback: no bundle, manifest checkout present, uv resolved from PATH.
+        let dev_repo = fake_checkout(&base.join("dev"));
+        let dev_bin = base.join("dev-bin");
+        fs::create_dir_all(&dev_bin).unwrap();
+        let path_uv = write_script(&dev_bin, "uv", "#!/bin/sh\n");
+        let path_env = format!("{}:/usr/bin:/bin", dev_bin.display());
+        let launched_dev = resolve_backend_launch(
+            None,
+            Path::new("/nonexistent/deformer-app"),
+            Some(&dev_repo.join("app")),
+            None,
+            &path_env,
+        )
+        .unwrap();
+        assert_eq!(launched_dev.root, canonical(&dev_repo));
+        assert_eq!(launched_dev.uv_path, path_uv);
+        assert!(!launched_dev.bundled);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -945,7 +1149,7 @@ exit 0
 "#,
         );
 
-        let running = spawn_backend(&script, &sample_options(), &base, "/usr/bin:/bin").unwrap();
+        let running = spawn_backend(&script, &sample_options(), &base, "/usr/bin:/bin", None).unwrap();
         assert!(running.pid > 0);
 
         let mut events = Vec::new();
@@ -1003,7 +1207,7 @@ exit 3
 "#,
         );
 
-        let running = spawn_backend(&script, &sample_options(), &base, "/usr/bin:/bin").unwrap();
+        let running = spawn_backend(&script, &sample_options(), &base, "/usr/bin:/bin", None).unwrap();
         let mut lines = Vec::new();
         let mut stderr_lines = Vec::new();
         let mut exit_status = None;

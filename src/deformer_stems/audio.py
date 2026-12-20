@@ -3,19 +3,46 @@
 from __future__ import annotations
 
 import math
+import os
 import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import numpy as np
 import soundfile as sf
-import torch
+
+try:  # PyTorch is optional: the standalone MLX build ships without it.
+    import torch
+except Exception:  # pragma: no cover - exercised in the lean MLX-only bundle
+    torch = None  # type: ignore[assignment]
 
 # Extensions that libsndfile cannot decode reliably and should go straight through ffmpeg.
 FFMPEG_PREFERRED_EXTENSIONS = frozenset({".m4a", ".aac", ".mp4", ".opus", ".wma", ".webm"})
+
+# Built-in macOS decoder used when ffmpeg is not installed.
+AFCONVERT_PATH = "/usr/bin/afconvert"
+
+
+def _is_torch_tensor(value: Any) -> bool:
+    return torch is not None and isinstance(value, torch.Tensor)
+
+
+def _as_numpy(wav: Any) -> np.ndarray:
+    """Return a float32 NumPy array from a torch.Tensor or array-like waveform."""
+    if _is_torch_tensor(wav):
+        return wav.detach().float().cpu().numpy()
+    return np.asarray(wav, dtype=np.float32)
+
+
+def _wrap_waveform(arr: np.ndarray) -> Any:
+    """Return a contiguous torch.Tensor when PyTorch is installed, else a NumPy array."""
+    arr = np.ascontiguousarray(arr, dtype=np.float32)
+    if torch is not None:
+        return torch.from_numpy(arr)
+    return arr
 
 
 @dataclass(frozen=True)
@@ -34,10 +61,7 @@ def compute_level_stats(wav: torch.Tensor | np.ndarray) -> tuple[float, float]:
 
     Returns `-inf` for silent signals.
     """
-    if isinstance(wav, torch.Tensor):
-        arr = wav.detach().float().cpu().numpy()
-    else:
-        arr = np.asarray(wav, dtype=np.float32)
+    arr = _as_numpy(wav)
 
     if arr.size == 0:
         return float("-inf"), float("-inf")
@@ -83,19 +107,23 @@ def format_summary_table(stats: Iterable[StemStats]) -> str:
     return "\n".join(lines)
 
 
-def _require_ffmpeg() -> str:
+def _require_ffmpeg(feature: str = "this audio format") -> str:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError(
-            "ffmpeg is required for this audio format but was not found on PATH. "
+            f"ffmpeg is required for {feature} but was not found on PATH. "
             "Install it with `brew install ffmpeg`."
         )
     return ffmpeg
 
 
-def _decode_with_ffmpeg(path: Path) -> tuple[torch.Tensor, int]:
+def _afconvert_available() -> bool:
+    return os.access(AFCONVERT_PATH, os.X_OK)
+
+
+def _decode_with_ffmpeg(path: Path) -> tuple[Any, int]:
     """Decode any ffmpeg-supported audio file to a temporary float32 WAV."""
-    ffmpeg = _require_ffmpeg()
+    ffmpeg = _require_ffmpeg("decoding this audio format")
     with tempfile.TemporaryDirectory(prefix="deformer-stems-in-") as tmpdir:
         tmp_wav = Path(tmpdir) / "decoded.wav"
         cmd = [
@@ -114,14 +142,53 @@ def _decode_with_ffmpeg(path: Path) -> tuple[torch.Tensor, int]:
         if proc.returncode != 0:
             raise RuntimeError(f"ffmpeg failed to decode {path}: {proc.stderr.strip()}")
         data, sample_rate = sf.read(str(tmp_wav), dtype="float32", always_2d=True)
-        return torch.from_numpy(np.ascontiguousarray(data.T)), int(sample_rate)
+        if data.size == 0:
+            raise ValueError(f"Decoded audio file is empty: {path}")
+        return _wrap_waveform(data.T), int(sample_rate)
 
 
-def read_audio(path: str | Path) -> tuple[torch.Tensor, int]:
+def _decode_with_afconvert(path: Path) -> tuple[Any, int]:
+    """Decode MP3/M4A/AAC/AIFF/CAF on stock macOS using `/usr/bin/afconvert`."""
+    if not _afconvert_available():
+        raise RuntimeError(
+            f"Cannot decode {path}: ffmpeg is not installed and macOS `afconvert` is unavailable. "
+            "Install ffmpeg with `brew install ffmpeg`."
+        )
+    with tempfile.TemporaryDirectory(prefix="deformer-stems-af-") as tmpdir:
+        tmp_wav = Path(tmpdir) / "decoded.wav"
+        cmd = [
+            AFCONVERT_PATH,
+            "-f",
+            "WAVE",
+            "-d",
+            "LEF32",
+            str(path),
+            str(tmp_wav),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not tmp_wav.is_file() or tmp_wav.stat().st_size == 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"afconvert failed to decode {path}: {detail}")
+        data, sample_rate = sf.read(str(tmp_wav), dtype="float32", always_2d=True)
+        if data.size == 0:
+            raise ValueError(f"Decoded audio file is empty: {path}")
+        return _wrap_waveform(data.T), int(sample_rate)
+
+
+def _decode_fallback(path: Path) -> tuple[Any, int]:
+    """Prefer ffmpeg when installed; otherwise use macOS's built-in `afconvert`."""
+    if shutil.which("ffmpeg"):
+        return _decode_with_ffmpeg(path)
+    if _afconvert_available():
+        return _decode_with_afconvert(path)
+    return _decode_with_ffmpeg(path)  # raises the clear "ffmpeg is required" error
+
+
+def read_audio(path: str | Path) -> tuple[Any, int]:
     """Read an audio file into `([channels, samples] float32, sample_rate)`.
 
-    Uses `soundfile` directly when supported and falls back transparently to
-    `ffmpeg` for containers/codecs that `soundfile` cannot decode cleanly.
+    Uses `soundfile` directly when supported, then falls back transparently to
+    `ffmpeg`, or to macOS's built-in `afconvert` when ffmpeg is not installed.
     """
     audio_path = Path(path)
     if not audio_path.is_file():
@@ -132,19 +199,19 @@ def read_audio(path: str | Path) -> tuple[torch.Tensor, int]:
         try:
             data, sample_rate = sf.read(str(audio_path), dtype="float32", always_2d=True)
             if data.size > 0 and np.all(np.isfinite(data)):
-                return torch.from_numpy(np.ascontiguousarray(data.T)), int(sample_rate)
+                return _wrap_waveform(data.T), int(sample_rate)
         except Exception:
             pass
 
-    wav, sample_rate = _decode_with_ffmpeg(audio_path)
-    if wav.numel() == 0:
+    wav, sample_rate = _decode_fallback(audio_path)
+    if np.asarray(wav).size == 0:
         raise ValueError(f"Decoded audio file is empty: {audio_path}")
     return wav, sample_rate
 
 
 def write_audio(
     path: str | Path,
-    wav: torch.Tensor,
+    wav: Any,
     sample_rate: int,
     fmt: str = "wav",
 ) -> Path:
@@ -152,7 +219,7 @@ def write_audio(
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    arr = wav.detach().float().cpu().numpy()
+    arr = _as_numpy(wav)
     if not np.all(np.isfinite(arr)):
         raise ValueError(f"Refusing to write non-finite samples to {out_path}")
 
@@ -163,7 +230,7 @@ def write_audio(
         sf.write(str(out_path), arr.T, int(sample_rate), subtype="PCM_24")
         return out_path
     if fmt == "mp3":
-        ffmpeg = _require_ffmpeg()
+        ffmpeg = _require_ffmpeg("MP3 output encoding")
         with tempfile.TemporaryDirectory(prefix="deformer-stems-out-") as tmpdir:
             tmp_wav = Path(tmpdir) / "stem.wav"
             sf.write(str(tmp_wav), arr.T, int(sample_rate), subtype="FLOAT")

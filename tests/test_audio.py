@@ -103,3 +103,49 @@ def test_mp3_encode_and_ffmpeg_decode_fallback(tmp_path):
     assert decoded_sr == sr
     assert decoded.shape[0] == 2
     assert torch.isfinite(decoded).all()
+
+
+@pytest.mark.skipif(not Path("/usr/bin/afconvert").exists(), reason="macOS afconvert not available")
+def test_read_audio_uses_afconvert_fallback_without_ffmpeg(tmp_path):
+    """Without ffmpeg on PATH, real MP3/AIFF/CAF files decode through /usr/bin/afconvert."""
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg needed once to generate the MP3 fixture")
+    sr = 44100
+    src_wav = tmp_path / "source.wav"
+    mp3_path = tmp_path / "tone.mp3"
+    t = np.linspace(0.0, 0.2, int(sr * 0.2), endpoint=False, dtype=np.float32)
+    tone = np.stack([0.4 * np.sin(2 * np.pi * 440 * t)] * 2)
+    write_audio(src_wav, tone, sr, fmt="wav")
+    subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-i", str(src_wav), "-codec:a", "libmp3lame", str(mp3_path)],
+        check=True,
+    )
+
+    real_sf_read = __import__("soundfile").read
+
+    def fail_once_then_real(path, *args, **kwargs):
+        if Path(path).suffix == ".mp3":
+            raise RuntimeError("simulated libsndfile mp3 failure")
+        return real_sf_read(path, *args, **kwargs)
+
+    with (
+        mock.patch("deformer_stems.audio.shutil.which", return_value=None),
+        mock.patch("deformer_stems.audio.sf.read", side_effect=fail_once_then_real),
+    ):
+        decoded, decoded_sr = read_audio(mp3_path)
+
+    assert decoded_sr == sr
+    assert tuple(decoded.shape)[0] == 2
+    assert decoded.shape[-1] > int(sr * 0.15)
+    assert torch.isfinite(decoded).all()
+    assert decoded.abs().max() > 0.1
+
+
+def test_mp3_write_without_ffmpeg_has_clear_error(tmp_path):
+    wav = torch.zeros(2, 1000)
+    with mock.patch("deformer_stems.audio.shutil.which", return_value=None):
+        with pytest.raises(RuntimeError, match="MP3 output encoding.*ffmpeg"):
+            write_audio(tmp_path / "out.mp3", wav, 44100, fmt="mp3")

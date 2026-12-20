@@ -7,13 +7,56 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
-import torch
-from deformer.inference import Separator, load_model
-from deformer.model.deformer import SLOT_NAMES
+import numpy as np
 
-VALID_STEMS: tuple[str, ...] = tuple(SLOT_NAMES)
+try:  # PyTorch is optional: the standalone MLX bundle ships without it.
+    import torch
+except Exception:  # pragma: no cover - exercised in the lean MLX-only bundle
+    torch = None  # type: ignore[assignment]
+
+try:
+    from deformer.inference import Separator as _DeFormerSeparator
+    from deformer.inference import load_model as _load_model
+    from deformer.model.deformer import SLOT_NAMES as _SLOT_NAMES
+except Exception:  # pragma: no cover - torch/DeFormer checkout not installed
+    _DeFormerSeparator = None
+    _load_model = None
+    _SLOT_NAMES = None
+
+# Match Meta FAIR's DeFormer slot order when the optional PyTorch package is absent.
+_FALLBACK_STEMS: tuple[str, ...] = (
+    "drums",
+    "bass",
+    "vocals",
+    "piano",
+    "ac_guitar",
+    "e_guitar",
+    "wind",
+    "pitched_perc",
+    "keys",
+    "sitar",
+    "sfx",
+    "strings",
+)
+VALID_STEMS: tuple[str, ...] = tuple(_SLOT_NAMES) if _SLOT_NAMES is not None else _FALLBACK_STEMS
+Separator = _DeFormerSeparator
+
+
+def _torch_unavailable(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError(
+        "The PyTorch DeFormer backend is not installed in this environment. "
+        "Use the default Apple MLX backend on Apple Silicon (--backend mlx), or run from a "
+        "full development checkout with `uv sync` to enable PyTorch."
+    )
+
+
+def load_model(*args: Any, **kwargs: Any) -> Any:
+    """Load a PyTorch DeFormer model when the optional torch stack is available."""
+    if _load_model is None:
+        _torch_unavailable()
+    return _load_model(*args, **kwargs)
 VALID_DEVICES: tuple[str, ...] = ("auto", "mps", "cpu")
 VALID_BACKENDS: tuple[str, ...] = ("auto", "mlx", "torch")
 VALID_DTYPES: tuple[str, ...] = ("auto", "bf16", "fp16", "fp32")
@@ -23,7 +66,7 @@ VALID_DTYPES: tuple[str, ...] = ("auto", "bf16", "fp16", "fp32")
 class SeparationResult:
     """Outputs and runtime metadata from separating a single audio file."""
 
-    stems: dict[str, torch.Tensor]
+    stems: dict[str, Any]
     device_used: str
     fell_back_to_cpu: bool
     elapsed_seconds: float
@@ -45,6 +88,8 @@ def mlx_is_available() -> bool:
 
 def mps_is_available() -> bool:
     """Return True if PyTorch MPS is built and available on this host."""
+    if torch is None:
+        return False
     return bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
 
 
@@ -79,57 +124,73 @@ def select_device(requested: str = "auto") -> str:
     return "mps" if mps_is_available() else "cpu"
 
 
-def validate_finite_stems(stems: dict[str, torch.Tensor]) -> None:
+def validate_finite_stems(stems: dict[str, Any]) -> None:
     """Raise ValueError if any separated stem contains NaN or Inf values."""
-    bad = [name for name, tensor in stems.items() if not bool(torch.isfinite(tensor).all())]
+    bad = []
+    for name, tensor in stems.items():
+        if torch is not None and isinstance(tensor, torch.Tensor):
+            finite = bool(torch.isfinite(tensor).all())
+        else:
+            finite = bool(np.isfinite(np.asarray(tensor)).all())
+        if not finite:
+            bad.append(name)
     if bad:
         raise ValueError(f"Non-finite (NaN/Inf) samples produced in stems: {', '.join(bad)}")
 
 
-class ProgressSeparator(Separator):
-    """PyTorch DeFormer `Separator` that clears MPS cache between batches and reports progress."""
+if torch is not None:
 
-    def __init__(
-        self,
-        model,
-        overlap: float = 0.5,
-        batch_size: int = 1,
-        progress_callback: Callable[[int, int], None] | None = None,
-    ) -> None:
-        super().__init__(model=model, overlap=overlap, batch_size=batch_size)
-        self.progress_callback = progress_callback
+    class ProgressSeparator(Separator if Separator is not None else object):
+        """PyTorch DeFormer `Separator` that clears MPS cache between batches and reports progress."""
 
-    @torch.no_grad()
-    def separate_tensor(self, wav: torch.Tensor) -> torch.Tensor:
-        """[C, N] at the model rate -> [K, C, N] (on CPU)."""
-        seg = self.cfg.segment_samples
-        n = wav.shape[-1]
-        wav = torch.nn.functional.pad(wav.float().cpu(), (0, max(0, seg - n)))
-        starts = self._window_starts(wav.shape[-1])
-        weight = torch.hann_window(seg, periodic=True).clamp_min(1e-2)
-        acc = torch.zeros(len(self.cfg.sources), wav.shape[0], wav.shape[-1])
-        norm = torch.zeros(wav.shape[-1])
+        def __init__(
+            self,
+            model,
+            overlap: float = 0.5,
+            batch_size: int = 1,
+            progress_callback: Callable[[int, int], None] | None = None,
+        ) -> None:
+            super().__init__(model=model, overlap=overlap, batch_size=batch_size)
+            self.progress_callback = progress_callback
 
-        total = len(starts)
-        completed = 0
-        is_mps = self.device.type == "mps"
+        @torch.no_grad()
+        def separate_tensor(self, wav: torch.Tensor) -> torch.Tensor:
+            """[C, N] at the model rate -> [K, C, N] (on CPU)."""
+            seg = self.cfg.segment_samples
+            n = wav.shape[-1]
+            wav = torch.nn.functional.pad(wav.float().cpu(), (0, max(0, seg - n)))
+            starts = self._window_starts(wav.shape[-1])
+            weight = torch.hann_window(seg, periodic=True).clamp_min(1e-2)
+            acc = torch.zeros(len(self.cfg.sources), wav.shape[0], wav.shape[-1])
+            norm = torch.zeros(wav.shape[-1])
 
-        for i in range(0, total, self.batch_size):
-            batch = starts[i : i + self.batch_size]
-            chunks = torch.stack([wav[:, s : s + seg] for s in batch]).to(self.device)
-            out = self.model(chunks).float().cpu()
-            if is_mps and hasattr(torch, "mps"):
-                del chunks
-                torch.mps.empty_cache()
-            for s, stems in zip(batch, out):
-                acc[..., s : s + seg] += stems * weight
-                norm[s : s + seg] += weight
-            completed += len(batch)
-            if self.progress_callback is not None:
-                self.progress_callback(completed, total)
+            total = len(starts)
+            completed = 0
+            is_mps = self.device.type == "mps"
 
-        return (acc / norm.clamp_min(1e-8))[..., :n]
+            for i in range(0, total, self.batch_size):
+                batch = starts[i : i + self.batch_size]
+                chunks = torch.stack([wav[:, s : s + seg] for s in batch]).to(self.device)
+                out = self.model(chunks).float().cpu()
+                if is_mps and hasattr(torch, "mps"):
+                    del chunks
+                    torch.mps.empty_cache()
+                for s, stems in zip(batch, out):
+                    acc[..., s : s + seg] += stems * weight
+                    norm[s : s + seg] += weight
+                completed += len(batch)
+                if self.progress_callback is not None:
+                    self.progress_callback(completed, total)
 
+            return (acc / norm.clamp_min(1e-8))[..., :n]
+
+else:
+
+    class ProgressSeparator:  # type: ignore[no-redef]
+        """Placeholder used only when the optional PyTorch DeFormer stack is absent."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _torch_unavailable()
 
 class ManagedSeparator:
     """Holds a loaded DeFormer model (MLX or PyTorch) and handles progress & fallback."""
