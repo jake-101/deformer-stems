@@ -99,6 +99,49 @@ flushed immediately; `SIGTERM`/`SIGINT` stop the run cleanly for Cancel buttons.
 
 Checkpoints are cached in `~/.cache/deformer-stems/` (override with `DEFORMER_STEMS_CACHE_DIR`), and converted MLX `.safetensors` weights are cached in `~/.cache/deformer-stems/mlx/`.
 
+### Pre-converted MLX weights on Hugging Face (no PyTorch)
+
+`deformer-stems` can download pre-converted MLX fp16 weights directly from a
+Hugging Face model repo and load them without importing PyTorch. When a repo is
+configured for a preset (`s` or `m`) and a compatible dtype (`auto` or `fp16`),
+it fetches `<preset>_fp16.safetensors` + `<preset>.config.json` from
+`https://huggingface.co/<repo>/resolve/main/...` into
+`~/.cache/deformer-stems/mlx/` using atomic `.part` downloads, emitting
+`--json-progress` `stage: downloading` events. Requests for `fp32`, `bf16`,
+`paper`, `paper_adv`, explicit `--ckpt`, or an unset repo fall back to the
+official `facebook/DeFormer` `.pt` download and local MLX conversion.
+
+Configure the repo in one of three ways:
+
+- **Default for all runs:** set `DEFAULT_MLX_HF_REPO` in
+  `src/deformer_stems/checkpoints.py` (single hook, e.g.
+  `"yourusername/DeFormer-MLX"`).
+- **Environment variable:** `export DEFORMER_MLX_HF_REPO="yourusername/DeFormer-MLX"`
+  (also passed through by the Rust app; default hook `DEFAULT_MLX_HF_REPO` in
+  `app/src/backend.rs`).
+- **Per-command flag:** `deformer-stems song.mp3 --model s --backend mlx --dtype fp16 --mlx-hf-repo yourusername/DeFormer-MLX`
+
+#### Building and uploading the bundle
+
+`scripts/export_hf_mlx.py` converts cached `deformer_s` / `deformer_m` weights
+into a ready-to-upload bundle in `/Users/jake/Downloads/DeFormer-MLX-hf-upload/`:
+`deformer_s_fp16.safetensors` (~92 MB) + `deformer_s.config.json`,
+`deformer_m_fp16.safetensors` (~305 MB) + `deformer_m.config.json`,
+`manifest.json`, `checksums.sha256`, `LICENSE` (CC-BY-NC-4.0), and `README.md`
+(model card). The script verifies SHA-256 checksums and reloads every exported
+`.safetensors` into `MLXDeFormer` (fp16, finite values, strict shapes/keys).
+
+```bash
+# Regenerate and verify the local bundle (uses cached ~/.cache/deformer-stems/mlx/ weights)
+uv run python scripts/export_hf_mlx.py
+
+# One-line upload once you have created the HF repo (log in with `hf auth login` first)
+hf upload <your-username>/DeFormer-MLX /Users/jake/Downloads/DeFormer-MLX-hf-upload . --repo-type model
+```
+
+After uploading, replace `<your-username>` with your Hugging Face username and set
+`DEFAULT_MLX_HF_REPO` (or set `DEFORMER_MLX_HF_REPO` / pass `--mlx-hf-repo`).
+
 ### Apple Silicon Benchmarks (Apple M5 Max, 64 GB, MLX 0.33.0)
 
 Single 4.0-second window (`176,400` samples @ 44.1 kHz, 12 stems), measured on real audio after 1 warmup window:
@@ -136,6 +179,7 @@ Zed's [GPUI](https://crates.io/crates/gpui) that drives the Apple MLX backend th
 - **Run / Cancel / Progress:** pinned transport dock with **Separate** and **Cancel**; Cancel sends `SIGTERM` to the backend process group (and force-kills with `SIGKILL` after 2.5 s or on a second click). Live progress bar shows stage, `Window 14 / 70`, percentage, elapsed time and ETA; failures appear in an inline error banner.
 - **Results:** written stems list with RMS / peak dBFS readouts and level bars, `Play` / `Stop` quick audition via macOS `afplay` (one at a time, cleaned up on quit), per-stem `Reveal` (`open -R`) and `Open Folder` (`open`), plus the count/names of skipped silent stems.
 - **Backend invocation:** `uv run --project <root> deformer-stems --backend mlx --dtype fp16 --model s|m --overlap ... --format ... --stems ... --json-progress [-o <dir>] [--skip-silent --silence-db -55] <input>`.
+- **Direct MLX downloads:** the app inherits/forwards `DEFORMER_MLX_HF_REPO` (with a single `DEFAULT_MLX_HF_REPO` constant hook in `app/src/backend.rs`) so packaged builds can fetch the pre-converted MLX fp16 bundle directly from Hugging Face without downloading/converting PyTorch `.pt` checkpoints.
 - **Backend root resolution:** (1) `DEFORMER_STEMS_ROOT` if it points at a checkout, (2) the repo compiled into the binary (`app/..`), (3) ancestors of the executable (so `dist/DeFormer.app` finds the repo beside it), (4) `~/Projects/deformer-stems`.
 - **Finder-friendly PATH:** the child process always gets `PATH` containing `/opt/homebrew/bin`, `~/.local/bin`, `/usr/local/bin`, `~/.cargo/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, and `/sbin` plus the inherited entries, so `uv` and `ffmpeg` are found even when the `.app` is opened from Finder.
 

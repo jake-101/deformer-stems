@@ -8,10 +8,12 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 HF_BASE_URL = "https://huggingface.co/facebook/DeFormer/resolve/main"
+HF_RESOLVE_BASE = "https://huggingface.co"
 
 MODEL_PRESETS: dict[str, str] = {
     "m": "deformer_m.pt",
@@ -22,6 +24,161 @@ MODEL_PRESETS: dict[str, str] = {
 
 DEFAULT_MODEL = "m"
 CACHE_DIR_ENV = "DEFORMER_STEMS_CACHE_DIR"
+
+# ---------------------------------------------------------------------------
+# Direct pre-converted MLX weights on Hugging Face (zero-PyTorch fast path)
+# ---------------------------------------------------------------------------
+
+# Single place to drop in the published MLX weights repo once created, e.g.
+# `DEFAULT_MLX_HF_REPO = "yourusername/DeFormer-MLX"`. Overridable at runtime
+# with the `DEFORMER_MLX_HF_REPO` environment variable or `--mlx-hf-repo`.
+DEFAULT_MLX_HF_REPO: str | None = None
+MLX_HF_REPO_ENV = "DEFORMER_MLX_HF_REPO"
+MLX_HF_DIRECT_PRESETS: tuple[str, ...] = ("s", "m")
+MLX_HF_DIRECT_DTYPES: tuple[str, ...] = ("auto", "fp16")
+
+
+@dataclass(frozen=True)
+class MLXBundleFiles:
+    """Resolved local paths for a direct Hugging Face MLX safetensors preset."""
+
+    preset: str
+    repo: str
+    weights_path: Path
+    config_path: Path
+
+
+def get_mlx_hf_repo(override: str | None = None) -> str | None:
+    """Resolve the MLX HF repo id from flag > `DEFORMER_MLX_HF_REPO` > default."""
+    raw = override
+    if raw is None or not raw.strip():
+        raw = os.environ.get(MLX_HF_REPO_ENV)
+    if raw is None or not raw.strip():
+        raw = DEFAULT_MLX_HF_REPO
+    if raw is None:
+        return None
+    repo = raw.strip().strip("/")
+    if repo.startswith(f"{HF_RESOLVE_BASE}/"):
+        repo = repo[len(HF_RESOLVE_BASE) + 1 :].strip("/")
+    return repo or None
+
+
+def mlx_hf_filenames(preset: str) -> tuple[str, str]:
+    """Return `(weights_filename, config_filename)` for a direct MLX HF preset."""
+    if preset not in MODEL_PRESETS:
+        valid = ", ".join(MODEL_PRESETS)
+        raise ValueError(f"Unknown model preset {preset!r}; expected one of: {valid}")
+    return f"deformer_{preset}_fp16.safetensors", f"deformer_{preset}.config.json"
+
+
+def mlx_hf_url(repo: str, filename: str) -> str:
+    """Return the direct Hugging Face `resolve/main` URL for a bundle file."""
+    return f"{HF_RESOLVE_BASE}/{repo}/resolve/main/{filename}"
+
+
+def mlx_direct_cache_paths(
+    preset: str, cache_dir: Path | None = None
+) -> tuple[Path, Path]:
+    """Cache paths under `~/.cache/deformer-stems/mlx/` for a direct MLX preset."""
+    base = Path(cache_dir) if cache_dir is not None else get_cache_dir()
+    weights_name, config_name = mlx_hf_filenames(preset)
+    mlx_dir = base / "mlx"
+    return mlx_dir / weights_name, mlx_dir / config_name
+
+
+def mlx_direct_applies(
+    model: str,
+    dtype: str = "auto",
+    ckpt: str | None = None,
+    repo: str | None = None,
+) -> bool:
+    """Return True when the direct MLX HF bundle path can satisfy this request."""
+    if ckpt is not None:
+        return False
+    if model not in MLX_HF_DIRECT_PRESETS:
+        return False
+    if dtype not in MLX_HF_DIRECT_DTYPES:
+        return False
+    return get_mlx_hf_repo(repo) is not None
+
+
+def _mlx_bundle_cached(weights_path: Path, config_path: Path) -> bool:
+    return (
+        weights_path.is_file()
+        and weights_path.stat().st_size > 0
+        and config_path.is_file()
+        and config_path.stat().st_size > 0
+    )
+
+
+def mlx_direct_needs_download(
+    model: str,
+    dtype: str = "auto",
+    ckpt: str | None = None,
+    repo: str | None = None,
+    cache_dir: Path | None = None,
+) -> bool:
+    """Return True when using the direct MLX HF path would download weights/config."""
+    if not mlx_direct_applies(model, dtype=dtype, ckpt=ckpt, repo=repo):
+        return False
+    weights_path, config_path = mlx_direct_cache_paths(model, cache_dir=cache_dir)
+    return not _mlx_bundle_cached(weights_path, config_path)
+
+
+def _ensure_mlx_file(
+    url: str,
+    dest: Path,
+    downloader: Callable[[str, Path], Path] | None,
+    filename: str,
+) -> Path:
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+    if downloader is not None:
+        return downloader(url, dest)
+    try:
+        return download_file_atomic(url, dest, progress_callback=_stderr_progress(filename))
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Failed to download MLX weights from {url}: {exc}") from exc
+
+
+def resolve_mlx_direct_checkpoint(
+    model: str = DEFAULT_MODEL,
+    dtype: str = "auto",
+    ckpt: str | None = None,
+    repo: str | None = None,
+    cache_dir: Path | None = None,
+    downloader: Callable[[str, Path], Path] | None = None,
+) -> MLXBundleFiles | None:
+    """Resolve/download `(fp16 .safetensors + .config.json)` from a MLX HF repo.
+
+    Returns ``None`` when this request must use the existing `facebook/DeFormer`
+    `.pt` + local MLX conversion path (repo unset, preset `paper*`, explicit
+    `--ckpt`, or a non-fp16 dtype such as `fp32`/`bf16`).
+    """
+    if not mlx_direct_applies(model, dtype=dtype, ckpt=ckpt, repo=repo):
+        return None
+    resolved_repo = get_mlx_hf_repo(repo)
+    assert resolved_repo is not None
+    weights_name, config_name = mlx_hf_filenames(model)
+    weights_path, config_path = mlx_direct_cache_paths(model, cache_dir=cache_dir)
+    _ensure_mlx_file(
+        mlx_hf_url(resolved_repo, weights_name),
+        weights_path,
+        downloader,
+        weights_name,
+    )
+    _ensure_mlx_file(
+        mlx_hf_url(resolved_repo, config_name),
+        config_path,
+        downloader,
+        config_name,
+    )
+    return MLXBundleFiles(
+        preset=model,
+        repo=resolved_repo,
+        weights_path=weights_path,
+        config_path=config_path,
+    )
 
 
 def get_cache_dir() -> Path:

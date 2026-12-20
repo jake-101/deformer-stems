@@ -821,6 +821,41 @@ def resolve_mlx_dtype(dtype_name: str = "auto") -> mx.Dtype:
     return MLX_DTYPE_MAP[dtype_name]
 
 
+def load_mlx_config_json(config_path: str | Path) -> MLXDeFormerConfig:
+    """Read a standalone `deformer_*.config.json` (or metadata wrapper) into a config."""
+    raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid MLX config JSON in {config_path}: expected an object")
+    # Accept both the clean HF `deformer_*.config.json` layout (bare config dict)
+    # and the cached `deformer_*.json` wrapper carrying source metadata.
+    if isinstance(raw.get("config"), dict):
+        raw = raw["config"]
+    return MLXDeFormerConfig.from_dict(raw)
+
+
+def load_mlx_safetensors(
+    weights_path: str | Path,
+    config_path: str | Path,
+    dtype: str | mx.Dtype = "auto",
+) -> MLXDeFormer:
+    """Load pre-converted MLX `.safetensors` + `.config.json` without PyTorch.
+
+    Used for the direct Hugging Face MLX bundle fast path: no `torch` import,
+    no PyTorch `.pt` checkpoint, just `mx.load` into a channels-last model.
+    """
+    w_path = Path(weights_path).expanduser().resolve()
+    c_path = Path(config_path).expanduser().resolve()
+    if not w_path.is_file():
+        raise FileNotFoundError(f"MLX weights not found: {w_path}")
+    if not c_path.is_file():
+        raise FileNotFoundError(f"MLX config not found: {c_path}")
+    mx_dtype = resolve_mlx_dtype(dtype) if isinstance(dtype, str) else dtype
+    cfg = load_mlx_config_json(c_path)
+    weights = mx.load(str(w_path))
+    model = MLXDeFormer(cfg, compute_dtype=mx_dtype)
+    return load_weights_into_model(model, weights, dtype=mx_dtype)
+
+
 def load_mlx_model(
     checkpoint_path: str | Path,
     dtype: str | mx.Dtype = "auto",

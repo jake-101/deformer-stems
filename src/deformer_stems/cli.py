@@ -16,7 +16,11 @@ from .checkpoints import (
     DEFAULT_MODEL,
     MODEL_PRESETS,
     checkpoint_needs_download,
+    get_mlx_hf_repo,
+    mlx_direct_applies,
+    mlx_direct_needs_download,
     resolve_checkpoint,
+    resolve_mlx_direct_checkpoint,
 )
 from .separator import VALID_BACKENDS, VALID_DEVICES, VALID_DTYPES, VALID_STEMS, ManagedSeparator
 
@@ -93,6 +97,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--ckpt",
         default=None,
         help="Explicit checkpoint local path or HTTP(S) URL (overrides --model).",
+    )
+    parser.add_argument(
+        "--mlx-hf-repo",
+        default=None,
+        help=(
+            "Hugging Face repo with pre-converted MLX fp16 weights (e.g. 'user/DeFormer-MLX'). "
+            "Overrides DEFORMER_MLX_HF_REPO; default is DEFAULT_MLX_HF_REPO in checkpoints.py."
+        ),
     )
     parser.add_argument(
         "--stems",
@@ -257,25 +269,62 @@ class JsonProgressEmitter:
         self.emit({"event": "error", "message": str(message)})
 
 
+def _uses_direct_mlx(args: argparse.Namespace) -> bool:
+    """Return True if this invocation selects Apple MLX as its backend."""
+    if args.ckpt is not None or args.backend == "torch":
+        return False
+    if args.backend == "mlx":
+        return True
+    if args.device in ("mps", "cpu"):
+        return False
+    from .separator import mlx_is_available
+
+    return mlx_is_available()
+
+
 def _run_separation(
     args: argparse.Namespace,
     inputs: list[Path],
     emitter: JsonProgressEmitter | None = None,
 ) -> None:
-    if emitter is not None and checkpoint_needs_download(model=args.model, ckpt=args.ckpt):
-        emitter.stage("downloading", f"Downloading checkpoint for DeFormer-{args.model.upper()}...")
+    hf_repo = get_mlx_hf_repo(getattr(args, "mlx_hf_repo", None))
+    direct_files = None
+    if hf_repo and _uses_direct_mlx(args) and mlx_direct_applies(
+        args.model, dtype=args.dtype, ckpt=args.ckpt, repo=hf_repo
+    ):
+        if emitter is not None and mlx_direct_needs_download(
+            model=args.model, dtype=args.dtype, ckpt=args.ckpt, repo=hf_repo
+        ):
+            emitter.stage(
+                "downloading",
+                f"Downloading MLX fp16 weights for DeFormer-{args.model.upper()} from {hf_repo}...",
+            )
+        direct_files = resolve_mlx_direct_checkpoint(
+            model=args.model, dtype=args.dtype, ckpt=args.ckpt, repo=hf_repo
+        )
 
-    ckpt_path = resolve_checkpoint(model=args.model, ckpt=args.ckpt)
-    separator = ManagedSeparator(
-        checkpoint_path=ckpt_path,
-        requested_device=args.device,
-        requested_backend=args.backend,
-        dtype=args.dtype,
-        overlap=args.overlap,
-        batch_size=args.batch_size,
-        verbose=emitter is None,
-        stage_callback=emitter.stage if emitter is not None else None,
-    )
+    if direct_files is not None:
+        ckpt_path = direct_files.weights_path
+        mlx_config_path: Path | None = direct_files.config_path
+    else:
+        if emitter is not None and checkpoint_needs_download(model=args.model, ckpt=args.ckpt):
+            emitter.stage("downloading", f"Downloading checkpoint for DeFormer-{args.model.upper()}...")
+        ckpt_path = resolve_checkpoint(model=args.model, ckpt=args.ckpt)
+        mlx_config_path = None
+
+    sep_kwargs: dict[str, Any] = {
+        "checkpoint_path": ckpt_path,
+        "requested_device": args.device,
+        "requested_backend": args.backend,
+        "dtype": args.dtype,
+        "overlap": args.overlap,
+        "batch_size": args.batch_size,
+        "verbose": emitter is None,
+        "stage_callback": emitter.stage if emitter is not None else None,
+    }
+    if mlx_config_path is not None:
+        sep_kwargs["mlx_config_path"] = mlx_config_path
+    separator = ManagedSeparator(**sep_kwargs)
 
     multi_input = len(inputs) > 1
     for input_path in inputs:

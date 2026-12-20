@@ -322,6 +322,35 @@ pub fn format_audio_extensions() -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Hugging Face MLX weights repo configuration
+// ---------------------------------------------------------------------------
+
+/// Environment variable passed to the Python backend to select a direct MLX
+/// Hugging Face repo (e.g. `username/DeFormer-MLX`).
+pub const MLX_HF_REPO_ENV: &str = "DEFORMER_MLX_HF_REPO";
+
+/// Single default hook for the uploaded MLX weights repo. Set to
+/// `Some("yourusername/DeFormer-MLX")` once the model repo exists; callers can
+/// still override it at runtime via `DEFORMER_MLX_HF_REPO`.
+pub const DEFAULT_MLX_HF_REPO: Option<&str> = None;
+
+/// Resolve the effective MLX HF repo id from an explicit env value, then default.
+pub fn resolve_mlx_hf_repo(
+    env_value: Option<&str>,
+    default_repo: Option<&str>,
+) -> Option<String> {
+    for candidate in [env_value, default_repo] {
+        if let Some(raw) = candidate {
+            let trimmed = raw.trim().trim_matches('/');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Project root / PATH resolution
 // ---------------------------------------------------------------------------
 
@@ -469,6 +498,10 @@ pub fn spawn_backend(
     cmd.env("PATH", path_env);
     cmd.env("PYTHONUNBUFFERED", "1");
     cmd.env_remove("PYTHONHOME");
+    let stored_repo = env::var(MLX_HF_REPO_ENV).ok();
+    if let Some(repo) = resolve_mlx_hf_repo(stored_repo.as_deref(), DEFAULT_MLX_HF_REPO) {
+        cmd.env(MLX_HF_REPO_ENV, repo);
+    }
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -597,6 +630,21 @@ mod tests {
             default_output_dir(Path::new("local.wav")),
             PathBuf::from("local - deformer stems")
         );
+    }
+
+    #[test]
+    fn mlx_hf_repo_resolution_prefers_env_then_default() {
+        assert_eq!(
+            resolve_mlx_hf_repo(Some(" jake/DeFormer-MLX "), Some("fallback/DeFormer-MLX")),
+            Some("jake/DeFormer-MLX".into())
+        );
+        assert_eq!(
+            resolve_mlx_hf_repo(None, Some("fallback/DeFormer-MLX")),
+            Some("fallback/DeFormer-MLX".into())
+        );
+        assert_eq!(resolve_mlx_hf_repo(Some("  "), Some("/x/y/")), Some("x/y".into()));
+        assert_eq!(resolve_mlx_hf_repo(None, None), None);
+        assert_eq!(resolve_mlx_hf_repo(Some(""), None), None);
     }
 
     #[test]

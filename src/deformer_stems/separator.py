@@ -144,10 +144,12 @@ class ManagedSeparator:
         batch_size: int = 1,
         verbose: bool = True,
         stage_callback: Callable[[str, str], None] | None = None,
+        mlx_config_path: Path | None = None,
     ) -> None:
         if dtype not in VALID_DTYPES:
             raise ValueError(f"Unknown dtype {dtype!r}; expected one of: {', '.join(VALID_DTYPES)}")
         self.checkpoint_path = Path(checkpoint_path)
+        self.mlx_config_path = Path(mlx_config_path) if mlx_config_path is not None else None
         self.requested_device = requested_device
         self.requested_backend = requested_backend
         self.requested_dtype = dtype
@@ -162,7 +164,12 @@ class ManagedSeparator:
         if self.backend_used == "mlx":
             import mlx.core as mx
 
-            from .mlx_model import has_valid_mlx_cache, load_mlx_model, resolve_mlx_dtype
+            from .mlx_model import (
+                has_valid_mlx_cache,
+                load_mlx_model,
+                load_mlx_safetensors,
+                resolve_mlx_dtype,
+            )
 
             if requested_device == "cpu":
                 mx.set_default_device(mx.cpu)
@@ -172,21 +179,34 @@ class ManagedSeparator:
                 self.device_used = "mlx-gpu"
             mx_dtype = resolve_mlx_dtype(dtype)
             self.dtype_used = str(mx_dtype).split(".")[-1]
-            if has_valid_mlx_cache(self.checkpoint_path):
+            if self.mlx_config_path is not None:
                 self._stage(
                     "loading",
-                    f"Loading cached MLX weights for {self.checkpoint_path.name}...",
+                    f"Loading MLX weights for {self.checkpoint_path.name}...",
+                )
+                self._log(
+                    f"Loading MLX safetensors {self.checkpoint_path.name} "
+                    f"(device={self.device_used}, dtype={self.dtype_used})..."
+                )
+                self.model = load_mlx_safetensors(
+                    self.checkpoint_path, self.mlx_config_path, dtype=mx_dtype
                 )
             else:
-                self._stage(
-                    "converting",
-                    f"Converting {self.checkpoint_path.name} to MLX safetensors...",
+                if has_valid_mlx_cache(self.checkpoint_path):
+                    self._stage(
+                        "loading",
+                        f"Loading cached MLX weights for {self.checkpoint_path.name}...",
+                    )
+                else:
+                    self._stage(
+                        "converting",
+                        f"Converting {self.checkpoint_path.name} to MLX safetensors...",
+                    )
+                self._log(
+                    f"Loading checkpoint {self.checkpoint_path.name} with MLX "
+                    f"(device={self.device_used}, dtype={self.dtype_used})..."
                 )
-            self._log(
-                f"Loading checkpoint {self.checkpoint_path.name} with MLX "
-                f"(device={self.device_used}, dtype={self.dtype_used})..."
-            )
-            self.model = load_mlx_model(self.checkpoint_path, dtype=mx_dtype)
+                self.model = load_mlx_model(self.checkpoint_path, dtype=mx_dtype)
         else:
             self.device_used = select_device(requested_device)
             self.dtype_used = "fp32"
