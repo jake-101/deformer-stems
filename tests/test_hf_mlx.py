@@ -425,6 +425,47 @@ def test_export_bundle_matches_source_configs_and_model_card_header(tmp_path):
     assert "Creative Commons Attribution-NonCommercial 4.0 International" in license_text
 
 
+def test_export_build_readme_matches_hf_model_card_metadata_and_links():
+    export_hf_mlx = _load_export_script()
+    readme = export_hf_mlx.build_readme(
+        {
+            "s": {
+                "weights_file": "deformer_s_fp16.safetensors",
+                "config_file": "deformer_s.config.json",
+                "parameter_count": 46_009_488,
+                "weights_bytes": 92_000_000,
+            },
+            "m": {
+                "weights_file": "deformer_m_fp16.safetensors",
+                "config_file": "deformer_m.config.json",
+                "parameter_count": 152_484_752,
+                "weights_bytes": 305_000_000,
+            },
+        }
+    )
+    assert readme.startswith("---\n")
+    frontmatter = readme.split("---", 2)[1]
+    assert "license: cc-by-nc-4.0" in frontmatter
+    assert "base_model: facebook/DeFormer" in frontmatter
+    assert "base_model_relation: quantized" in frontmatter
+    assert "tags: [mlx, apple-silicon, music-source-separation, audio]" in frontmatter
+    assert "library_name: mlx" in frontmatter
+    assert "pipeline_tag: audio-to-audio" in frontmatter
+
+    for needle in (
+        "[facebook/DeFormer](https://huggingface.co/facebook/DeFormer)",
+        "[jake-101/deformer-stems](https://github.com/jake-101/deformer-stems)",
+        "github.com/facebookresearch/DeFormer",
+        "arXiv:2612.27220",
+        "jasperketon3/DeFormer-MLX",
+        "Meta FAIR",
+        "Or Tal",
+        "Yossi Adi",
+        "NHWC",
+    ):
+        assert needle in readme
+
+
 def test_cli_uses_direct_mlx_bundle_with_json_downloading_stage(tmp_path, monkeypatch, capsys):
     import torch
 

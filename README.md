@@ -32,7 +32,15 @@ Grab the latest release from **[GitHub Releases](https://github.com/jake-101/def
 | `DeFormer-Studio-v0.1.0-macos-arm64.zip` | Portable app archive — unzip and move `DeFormer.app` to `/Applications` |
 | `SHA256SUMS.txt` | SHA-256 checksums for both archives |
 
-**Requirements:** Apple Silicon Mac (M1/M2/M3/M4/M5 or newer), macOS 13 Ventura or later. The `.app` is self-contained: it bundles `uv` and a lean MLX-only backend whose only Python dependencies are `mlx`, `numpy`, and `soundfile` — **no PyTorch, no git clone, no Homebrew**.
+### Requirements
+
+| Requirement | Details |
+| --- | --- |
+| **CPU / Chip** | **Apple Silicon Mac** (`arm64` — M1 / M2 / M3 / M4 / M5 or newer). Intel Macs (`x86_64`) are **not supported** (Apple MLX requires Apple Silicon Metal). |
+| **OS** | **macOS 13.3+** (Ventura or later). |
+| **Unified Memory (RAM / VRAM)** | • **DeFormer-S (`fp16`, app default):** **16 GB+ RAM** recommended (~7.4 GB peak MLX GPU memory; 8 GB Macs will likely swap heavily or OOM).<br>• **DeFormer-M (`fp16`, high quality):** **24 GB+ RAM** recommended (~11.2 GB peak MLX GPU memory; borderline on 16 GB Macs if other apps are open).<br>• *CLI `fp32` mode doubles peak memory: **24 GB+** for DeFormer-S, **36 GB+** for DeFormer-M.* |
+| **Disk Space** | ~400 MB for the app and MLX runtime, plus ~88 MB (`DeFormer-S`) / ~291 MB (`DeFormer-M`) for cached weights and room for exported stems. |
+| **Software & Network** | Self-contained `.app` — bundles `uv` and a lean MLX-only backend (`mlx`, `numpy`, `soundfile`). **No Python, PyTorch, Homebrew, or `ffmpeg` required** for the standalone `.dmg`/`.zip` app (internet needed once for first-run MLX runtime setup and opt-in weight download; optional `ffmpeg` only if exporting `.mp3` stems). |
 
 ### First launch
 

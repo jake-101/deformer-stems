@@ -152,6 +152,8 @@ def build_readme(presets_meta: dict[str, dict[str, Any]]) -> str:
     m_mb = m_info["weights_bytes"] / 1_000_000
     return f"""---
 license: cc-by-nc-4.0
+base_model: facebook/DeFormer
+base_model_relation: quantized
 tags: [mlx, apple-silicon, music-source-separation, audio]
 library_name: mlx
 pipeline_tag: audio-to-audio
@@ -159,8 +161,8 @@ pipeline_tag: audio-to-audio
 
 # DeFormer-MLX
 
-Pre-converted **Apple MLX** weights for [DeFormer](https://github.com/facebookresearch/DeFormer),
-Meta FAIR's 12-stem music source separation model, formatted as fp16 `.safetensors`
+Pre-converted **Apple MLX** (`fp16`) weights for [facebook/DeFormer](https://huggingface.co/facebook/DeFormer),
+Meta FAIR's 12-stem music source separation model, formatted as `.safetensors`
 with channels-last (`NHWC`) layout for fast Apple Silicon inference without PyTorch.
 
 ## Attribution
@@ -175,8 +177,8 @@ All model architecture, trained weights, and original code are their work:
 
 ## What was modified
 
-This repository is a **format conversion only** of the official PyTorch `.pt`
-checkpoints from `facebook/DeFormer`:
+This repository is a **format and precision conversion only** of the official PyTorch `.pt`
+checkpoints from [facebook/DeFormer](https://huggingface.co/facebook/DeFormer):
 
 - Converted the PyTorch `.pt` checkpoints (`deformer_s.pt`, `deformer_m.pt`) to
   Apple MLX fp16 `.safetensors` weights.
@@ -202,9 +204,7 @@ Also included:
 
 ## Quick usage
 
-Install or clone `deformer-stems` on Apple Silicon, then separate audio — the
-CLI defaults to this repository (`jasperketon3/DeFormer-MLX`) for direct MLX
-fp16 downloads:
+Download the native macOS app or CLI from [jake-101/deformer-stems](https://github.com/jake-101/deformer-stems) — it defaults to this repository (`jasperketon3/DeFormer-MLX`) for direct MLX fp16 downloads:
 
 ```bash
 # DeFormer-S MLX fp16 (fast, ~{s_mb:.0f} MB download)
@@ -221,7 +221,7 @@ The CLI downloads `<preset>_fp16.safetensors` and `<preset>.config.json` directl
 into `~/.cache/deformer-stems/mlx/` with atomic `.part` downloads, then loads them
 with MLX without importing or running PyTorch. Requests for `fp32`, `bf16`, the
 `paper` presets, or a missing/unavailable direct file fall back to the official
-`facebook/DeFormer` `.pt` checkpoints and local conversion.
+[facebook/DeFormer](https://huggingface.co/facebook/DeFormer) `.pt` checkpoints and local conversion.
 
 To load the weights directly from Python with MLX:
 
