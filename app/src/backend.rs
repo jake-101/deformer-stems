@@ -1,4 +1,4 @@
-//! Pure backend helpers + MLX CLI process plumbing for the DeFormer GPUI app.
+//! Pure backend helpers + MLX CLI process plumbing for the StemLab GPUI app.
 //!
 //! Everything in the top half of this module is deterministic and unit-tested so the
 //! UI layer in `main.rs` stays a thin renderer.
@@ -23,59 +23,260 @@ use std::thread;
 pub struct StemSpec {
     pub cli_name: &'static str,
     pub label: &'static str,
-    pub color: u32,
     pub core: bool,
 }
 
-/// Display order used across chips, result rows, and the `--stems` argument.
+/// DeFormer 12-stem display order used across pills, result rows, and `--stems`.
 pub const STEM_SPECS: [StemSpec; 12] = [
-    StemSpec { cli_name: "drums", label: "Drums", color: 0xF59E0B, core: true },
-    StemSpec { cli_name: "bass", label: "Bass", color: 0xA78BFA, core: true },
-    StemSpec { cli_name: "vocals", label: "Vocals", color: 0xF472B6, core: true },
-    StemSpec { cli_name: "keys", label: "Keys", color: 0x38BDF8, core: true },
-    StemSpec { cli_name: "piano", label: "Piano", color: 0x60A5FA, core: false },
-    StemSpec { cli_name: "ac_guitar", label: "Ac. Guitar", color: 0x34D399, core: false },
-    StemSpec { cli_name: "e_guitar", label: "E. Guitar", color: 0xFB923C, core: false },
-    StemSpec { cli_name: "strings", label: "Strings", color: 0xC084FC, core: false },
-    StemSpec { cli_name: "wind", label: "Wind", color: 0x2DD4BF, core: false },
-    StemSpec { cli_name: "pitched_perc", label: "Pitched Perc", color: 0xFBBF24, core: false },
-    StemSpec { cli_name: "sitar", label: "Sitar", color: 0xFB7185, core: false },
-    StemSpec { cli_name: "sfx", label: "SFX", color: 0x94A3B8, core: false },
+    StemSpec { cli_name: "drums", label: "Drums", core: true },
+    StemSpec { cli_name: "bass", label: "Bass", core: true },
+    StemSpec { cli_name: "vocals", label: "Vocals", core: true },
+    StemSpec { cli_name: "keys", label: "Keys", core: true },
+    StemSpec { cli_name: "piano", label: "Piano", core: false },
+    StemSpec { cli_name: "ac_guitar", label: "Ac. Guitar", core: false },
+    StemSpec { cli_name: "e_guitar", label: "E. Guitar", core: false },
+    StemSpec { cli_name: "strings", label: "Strings", core: false },
+    StemSpec { cli_name: "wind", label: "Wind", core: false },
+    StemSpec { cli_name: "pitched_perc", label: "Pitched Perc", core: false },
+    StemSpec { cli_name: "sitar", label: "Sitar", core: false },
+    StemSpec { cli_name: "sfx", label: "SFX", core: false },
 ];
 
+/// Stem Fission 4-stem order (`vocals, drums, bass, other`).
+pub const FISSION_STEMS: [StemSpec; 4] = [
+    StemSpec { cli_name: "vocals", label: "Vocals", core: true },
+    StemSpec { cli_name: "drums", label: "Drums", core: true },
+    StemSpec { cli_name: "bass", label: "Bass", core: true },
+    StemSpec { cli_name: "other", label: "Other", core: true },
+];
+
+/// Vocal De-Reverb 2-stem order (`vocals, reverb`).
+pub const DEREVERB_STEMS: [StemSpec; 2] = [
+    StemSpec { cli_name: "vocals", label: "Vocals", core: true },
+    StemSpec { cli_name: "reverb", label: "Reverb", core: false },
+];
+
+#[allow(dead_code)]
 pub const STEM_COUNT: usize = STEM_SPECS.len();
 #[allow(dead_code)]
 pub const SILENCE_DB: f64 = -55.0;
 
 pub fn stem_spec(cli_name: &str) -> Option<StemSpec> {
-    STEM_SPECS.iter().copied().find(|s| s.cli_name == cli_name)
+    STEM_SPECS
+        .iter()
+        .chain(FISSION_STEMS.iter())
+        .chain(DEREVERB_STEMS.iter())
+        .copied()
+        .find(|s| s.cli_name == cli_name)
+}
+
+// ---------------------------------------------------------------------------
+// Unified model registry (Stem Fission + DeFormer)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModelId {
+    FissionSmall,
+    FissionLarge,
+    FissionDereverb,
+    DeformerS,
+    DeformerM,
+}
+
+impl ModelId {
+    pub const ALL: [ModelId; 5] = [
+        ModelId::FissionSmall,
+        ModelId::FissionLarge,
+        ModelId::FissionDereverb,
+        ModelId::DeformerS,
+        ModelId::DeformerM,
+    ];
+
+    pub const FISSION_MODELS: [ModelId; 3] = [
+        ModelId::FissionSmall,
+        ModelId::FissionLarge,
+        ModelId::FissionDereverb,
+    ];
+
+    pub const DEFORMER_MODELS: [ModelId; 2] = [ModelId::DeformerS, ModelId::DeformerM];
+
+    pub fn cli_value(self) -> &'static str {
+        match self {
+            ModelId::FissionSmall => "fission-small",
+            ModelId::FissionLarge => "fission-large",
+            ModelId::FissionDereverb => "fission-dereverb",
+            ModelId::DeformerS => "s",
+            ModelId::DeformerM => "m",
+        }
+    }
+
+    pub fn from_cli_value(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fission-small" | "fission_small" | "stem-fission-small" | "v1-small" => {
+                Some(ModelId::FissionSmall)
+            }
+            "fission-large" | "fission_large" | "stem-fission-large" | "v1-large" => {
+                Some(ModelId::FissionLarge)
+            }
+            "fission-dereverb" | "fission_dereverb" | "dereverb" | "vocal-dereverb" => {
+                Some(ModelId::FissionDereverb)
+            }
+            "s" | "deformer-s" | "fast" => Some(ModelId::DeformerS),
+            "m" | "deformer-m" | "high_quality" | "high-quality" => Some(ModelId::DeformerM),
+            _ => None,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            ModelId::FissionSmall => 0,
+            ModelId::FissionLarge => 1,
+            ModelId::FissionDereverb => 2,
+            ModelId::DeformerS => 3,
+            ModelId::DeformerM => 4,
+        }
+    }
+
+    pub fn is_fission(self) -> bool {
+        matches!(
+            self,
+            ModelId::FissionSmall | ModelId::FissionLarge | ModelId::FissionDereverb
+        )
+    }
+
+    pub fn is_deformer(self) -> bool {
+        !self.is_fission()
+    }
+
+    /// Sidebar row title.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ModelId::FissionSmall => "v1-Small",
+            ModelId::FissionLarge => "v1-Large",
+            ModelId::FissionDereverb => "Vocal De-Reverb",
+            ModelId::DeformerS => "DeFormer-S",
+            ModelId::DeformerM => "DeFormer-M",
+        }
+    }
+
+    /// Workspace header title.
+    pub fn full_name(self) -> &'static str {
+        match self {
+            ModelId::FissionSmall => "Stem Fission · v1-Small",
+            ModelId::FissionLarge => "Stem Fission · v1-Large",
+            ModelId::FissionDereverb => "Stem Fission · Vocal De-Reverb",
+            ModelId::DeformerS => "DeFormer · S",
+            ModelId::DeformerM => "DeFormer · M",
+        }
+    }
+
+    /// Sidebar row subtitle.
+    pub fn sidebar_detail(self) -> &'static str {
+        match self {
+            ModelId::FissionSmall => "4 stems · Fast",
+            ModelId::FissionLarge => "4 stems · Studio",
+            ModelId::FissionDereverb => "Vocals + Reverb",
+            ModelId::DeformerS => "12 stems · Fast",
+            ModelId::DeformerM => "12 stems · Quality",
+        }
+    }
+
+    /// Calm one-line workspace subtitle.
+    pub fn header_subtitle(self) -> &'static str {
+        match self {
+            ModelId::FissionSmall => "4 stems · MIT · ~4 GB unified memory",
+            ModelId::FissionLarge => "4 stems · MIT · ~7 GB unified memory",
+            ModelId::FissionDereverb => "2 stems · MIT · ~7 GB unified memory",
+            ModelId::DeformerS => "12 stems · CC-BY-NC-4.0 · 16 GB+ unified memory",
+            ModelId::DeformerM => "12 stems · CC-BY-NC-4.0 · 24 GB+ unified memory",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn license(self) -> &'static str {
+        if self.is_fission() {
+            "MIT"
+        } else {
+            "CC-BY-NC-4.0"
+        }
+    }
+
+    /// Human label used in download progress and setup sheets.
+    pub fn download_label(self) -> &'static str {
+        match self {
+            ModelId::FissionSmall => "Stem Fission v1-Small",
+            ModelId::FissionLarge => "Stem Fission v1-Large",
+            ModelId::FissionDereverb => "Stem Fission Vocal De-Reverb",
+            ModelId::DeformerS => "DeFormer-S",
+            ModelId::DeformerM => "DeFormer-M",
+        }
+    }
+
+    pub fn download_size_label(self) -> &'static str {
+        match self {
+            ModelId::FissionSmall => "~1.8 GB",
+            ModelId::FissionLarge => "~5.4 GB",
+            ModelId::FissionDereverb => "~2.1 GB",
+            ModelId::DeformerS => "~88 MB",
+            ModelId::DeformerM => "~291 MB",
+        }
+    }
+
+    pub fn default_quality(self) -> FissionQuality {
+        match self {
+            ModelId::FissionSmall => FissionQuality::Medium,
+            ModelId::FissionLarge => FissionQuality::High,
+            ModelId::FissionDereverb => FissionQuality::Highest,
+            ModelId::DeformerS | ModelId::DeformerM => FissionQuality::High,
+        }
+    }
+
+    pub fn available_stems(self) -> &'static [StemSpec] {
+        match self {
+            ModelId::FissionSmall | ModelId::FissionLarge => &FISSION_STEMS,
+            ModelId::FissionDereverb => &DEREVERB_STEMS,
+            ModelId::DeformerS | ModelId::DeformerM => &STEM_SPECS,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn has_stem(self, cli_name: &str) -> bool {
+        self.available_stems()
+            .iter()
+            .any(|spec| spec.cli_name == cli_name)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelPreset {
-    Fast,
-    HighQuality,
+pub enum FissionQuality {
+    Medium,
+    High,
+    Highest,
 }
 
-impl ModelPreset {
+impl FissionQuality {
     pub fn cli_value(self) -> &'static str {
         match self {
-            ModelPreset::Fast => "s",
-            ModelPreset::HighQuality => "m",
+            FissionQuality::Medium => "medium",
+            FissionQuality::High => "high",
+            FissionQuality::Highest => "highest",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            ModelPreset::Fast => "DeFormer-S",
-            ModelPreset::HighQuality => "DeFormer-M",
+            FissionQuality::Medium => "Medium",
+            FissionQuality::High => "High",
+            FissionQuality::Highest => "Highest",
         }
     }
 
-    pub fn detail(self) -> &'static str {
-        match self {
-            ModelPreset::Fast => "Fast · 46M",
-            ModelPreset::HighQuality => "High Quality · 153M",
+    pub fn from_cli_value(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "medium" => Some(FissionQuality::Medium),
+            "high" => Some(FissionQuality::High),
+            "highest" | "max" => Some(FissionQuality::Highest),
+            _ => None,
         }
     }
 }
@@ -104,6 +305,7 @@ impl OverlapPreset {
         }
     }
 
+    #[allow(dead_code)]
     pub fn detail(self) -> &'static str {
         match self {
             OverlapPreset::Fast => "Fast",
@@ -142,23 +344,47 @@ impl OutputFormat {
 pub struct SeparateOptions {
     pub input: PathBuf,
     pub out_dir: PathBuf,
-    pub model: ModelPreset,
+    pub model: ModelId,
+    pub quality: FissionQuality,
     pub overlap: OverlapPreset,
     pub format: OutputFormat,
     pub stems: Vec<String>,
     pub skip_silent: bool,
     pub silence_db: f64,
+    pub fission_hf_repo: Option<String>,
     pub mlx_hf_repo: Option<String>,
 }
 
-/// Default output folder: `<input_parent>/<track_stem> - deformer stems`.
+/// Default output folder: `<input_parent>/<track_stem> - stemlab`.
 pub fn default_output_dir(input: &Path) -> PathBuf {
     let parent = input.parent().unwrap_or_else(|| Path::new(""));
     let stem = input
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "track".to_string());
-    parent.join(format!("{stem} - deformer stems"))
+    parent.join(format!("{stem} - stemlab"))
+}
+
+fn nonempty_repo(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty())
+        .map(|repo| repo.trim_matches('/').to_string())
+}
+
+/// For Stem Fission, only pass `--stems` when the user picked a strict subset of
+/// the model's stems; all-selected lets the backend use its native default order.
+fn fission_subset_csv(model: ModelId, stems: &[String]) -> Option<String> {
+    let available = model.available_stems();
+    if stems.is_empty() || stems.len() >= available.len() {
+        return None;
+    }
+    let available_names: Vec<&str> = available.iter().map(|s| s.cli_name).collect();
+    if stems.iter().all(|stem| available_names.contains(&stem.as_str())) {
+        Some(stems.join(","))
+    } else {
+        None
+    }
 }
 
 /// Arguments passed to `uv` (the binary itself is resolved separately).
@@ -170,34 +396,53 @@ pub fn build_cli_args(opts: &SeparateOptions, project_root: &Path) -> Vec<String
         "deformer-stems".into(),
         "--backend".into(),
         "mlx".into(),
-        "--dtype".into(),
-        "fp16".into(),
-        "--model".into(),
-        opts.model.cli_value().into(),
-        "--overlap".into(),
-        opts.overlap.cli_value().into(),
-        "--format".into(),
-        opts.format.cli_value().into(),
-        "--stems".into(),
-        opts.stems.join(","),
         "--json-progress".into(),
-        "-o".into(),
-        opts.out_dir.to_string_lossy().into_owned(),
     ];
-    if opts.skip_silent {
-        args.push("--skip-silent".into());
-        args.push("--silence-db".into());
-        args.push(format!("{}", opts.silence_db));
-    }
-    if let Some(repo) = opts
-        .mlx_hf_repo
-        .as_deref()
-        .map(str::trim)
-        .filter(|repo| !repo.is_empty())
-    {
+
+    if opts.model.is_fission() {
+        args.push("--model".into());
+        args.push(opts.model.cli_value().into());
+        args.push("--quality".into());
+        args.push(opts.quality.cli_value().into());
+        args.push("--format".into());
+        args.push(opts.format.cli_value().into());
+        if let Some(csv) = fission_subset_csv(opts.model, &opts.stems) {
+            args.push("--stems".into());
+            args.push(csv);
+        }
+        if opts.skip_silent {
+            args.push("--skip-silent".into());
+            args.push("--silence-db".into());
+            args.push(format!("{}", opts.silence_db));
+        }
+        let repo = nonempty_repo(opts.fission_hf_repo.as_deref())
+            .unwrap_or_else(|| DEFAULT_STEM_FISSION_MLX_HF_REPO.to_string());
+        args.push("--stem-fission-hf-repo".into());
+        args.push(repo);
+    } else {
+        args.push("--model".into());
+        args.push(opts.model.cli_value().into());
+        args.push("--dtype".into());
+        args.push("fp16".into());
+        args.push("--overlap".into());
+        args.push(opts.overlap.cli_value().into());
+        args.push("--format".into());
+        args.push(opts.format.cli_value().into());
+        let repo = nonempty_repo(opts.mlx_hf_repo.as_deref())
+            .unwrap_or_else(|| DEFAULT_DEFORMER_MLX_HF_REPO.to_string());
         args.push("--mlx-hf-repo".into());
-        args.push(repo.to_string());
+        args.push(repo);
+        args.push("--stems".into());
+        args.push(opts.stems.join(","));
+        if opts.skip_silent {
+            args.push("--skip-silent".into());
+            args.push("--silence-db".into());
+            args.push(format!("{}", opts.silence_db));
+        }
     }
+
+    args.push("-o".into());
+    args.push(opts.out_dir.to_string_lossy().into_owned());
     args.push(opts.input.to_string_lossy().into_owned());
     args
 }
@@ -206,6 +451,7 @@ pub fn build_cli_args(opts: &SeparateOptions, project_root: &Path) -> Vec<String
 pub fn build_download_args(
     models: &[String],
     project_root: &Path,
+    fission_hf_repo: Option<&str>,
     mlx_hf_repo: Option<&str>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -218,9 +464,21 @@ pub fn build_download_args(
         models.join(","),
         "--json-progress".into(),
     ];
-    if let Some(repo) = mlx_hf_repo.map(str::trim).filter(|repo| !repo.is_empty()) {
+    let parsed: Vec<ModelId> = models
+        .iter()
+        .filter_map(|model| ModelId::from_cli_value(model))
+        .collect();
+    if parsed.iter().any(|model| model.is_fission()) {
+        let repo = nonempty_repo(fission_hf_repo)
+            .unwrap_or_else(|| DEFAULT_STEM_FISSION_MLX_HF_REPO.to_string());
+        args.push("--stem-fission-hf-repo".into());
+        args.push(repo);
+    }
+    if parsed.iter().any(|model| model.is_deformer()) {
+        let repo = nonempty_repo(mlx_hf_repo)
+            .unwrap_or_else(|| DEFAULT_DEFORMER_MLX_HF_REPO.to_string());
         args.push("--mlx-hf-repo".into());
-        args.push(repo.to_string());
+        args.push(repo);
     }
     args
 }
@@ -379,13 +637,18 @@ pub fn format_audio_extensions() -> &'static str {
 // Hugging Face MLX weights repo configuration
 // ---------------------------------------------------------------------------
 
-/// Environment variable passed to the Python backend to select a direct MLX
-/// Hugging Face repo (defaults to `DEFAULT_MLX_HF_REPO` below).
+/// Environment variable passed to the Python backend to select the DeFormer MLX repo.
 pub const MLX_HF_REPO_ENV: &str = "DEFORMER_MLX_HF_REPO";
 
-/// Single default hook for the uploaded MLX weights repo. Callers can still
-/// override it at runtime via `DEFORMER_MLX_HF_REPO`.
-pub const DEFAULT_MLX_HF_REPO: Option<&str> = Some("jasperketon3/DeFormer-MLX");
+/// Environment variable passed to the Python backend to select the Stem Fission MLX repo.
+pub const STEM_FISSION_MLX_HF_REPO_ENV: &str = "STEM_FISSION_MLX_HF_REPO";
+
+pub const DEFAULT_DEFORMER_MLX_HF_REPO: &str = "jasperketon3/DeFormer-MLX";
+pub const DEFAULT_STEM_FISSION_MLX_HF_REPO: &str = "jasperketon3/stem-fission-mlx";
+
+/// Backwards-compatible default hook for the DeFormer MLX weights repo.
+#[allow(dead_code)]
+pub const DEFAULT_MLX_HF_REPO: Option<&str> = Some(DEFAULT_DEFORMER_MLX_HF_REPO);
 
 /// Resolve the effective MLX HF repo id from an explicit env value, then default.
 pub fn resolve_mlx_hf_repo(
@@ -423,7 +686,7 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// `Contents/Resources` directory for `.../DeFormer.app/Contents/MacOS/deformer-app`.
+/// `Contents/Resources` directory for `.../StemLab.app/Contents/MacOS/stemlab`.
 pub fn bundle_resources_dir(exe_path: &Path) -> Option<PathBuf> {
     let macos_dir = exe_path.parent()?;
     let contents_dir = macos_dir.parent()?;
@@ -469,7 +732,7 @@ pub struct BackendLaunch {
 ///
 /// Priority:
 /// 1. `DEFORMER_STEMS_ROOT` env override (local checkout)
-/// 2. Bundled `DeFormer.app/Contents/Resources/backend` + `Resources/bin/uv`
+/// 2. Bundled `StemLab.app/Contents/Resources/backend` + `Resources/bin/uv`
 /// 3. Local dev checkout fallback (`cargo run` from source) + `uv` on PATH
 pub fn resolve_backend_launch(
     env_override: Option<&str>,
@@ -517,7 +780,7 @@ pub fn resolve_backend_launch(
 /// 1. `DEFORMER_STEMS_ROOT` env override (when it points at a valid checkout)
 /// 2. compiled default (`manifest_dir` = `<repo>/app`, so its parent is the repo)
 /// 3. ancestors of the running executable (covers `app/target/release` and
-///    `<repo>/dist/DeFormer.app/Contents/MacOS` when the bundle stays beside the repo)
+///    `<repo>/dist/StemLab.app/Contents/MacOS` when the bundle stays beside the repo)
 /// 4. `~/Projects/deformer-stems` convenience fallback
 pub fn resolve_backend_root(
     env_override: Option<&str>,
@@ -649,6 +912,7 @@ pub fn spawn_backend(
         project_root,
         path_env,
         project_env,
+        opts.fission_hf_repo.as_deref(),
         opts.mlx_hf_repo.as_deref(),
     )
 }
@@ -660,15 +924,17 @@ pub fn spawn_download(
     project_root: &Path,
     path_env: &str,
     project_env: Option<&Path>,
+    fission_hf_repo: Option<&str>,
     mlx_hf_repo: Option<&str>,
 ) -> Result<RunningBackend, String> {
-    let args = build_download_args(models, project_root, mlx_hf_repo);
+    let args = build_download_args(models, project_root, fission_hf_repo, mlx_hf_repo);
     spawn_uv_process(
         uv_path,
         &args,
         project_root,
         path_env,
         project_env,
+        fission_hf_repo,
         mlx_hf_repo,
     )
 }
@@ -679,7 +945,8 @@ fn spawn_uv_process(
     project_root: &Path,
     path_env: &str,
     project_env: Option<&Path>,
-    explicit_repo: Option<&str>,
+    explicit_fission_repo: Option<&str>,
+    explicit_deformer_repo: Option<&str>,
 ) -> Result<RunningBackend, String> {
     if let Some(project_env) = project_env {
         if let Some(parent) = project_env.parent() {
@@ -700,21 +967,35 @@ fn spawn_uv_process(
     cmd.env_remove("PYTHONHOME");
     if let Some(project_env) = project_env {
         // Bundled `.app` mode: keep the app bundle immutable and install the tiny
-        // Python + MLX runtime into ~/Library/Application Support/DeFormer Studio/venv.
+        // Python + MLX runtime into ~/Library/Application Support/StemLab/venv.
         cmd.env("UV_PROJECT_ENVIRONMENT", project_env);
         cmd.env("UV_NO_PROGRESS", "1");
         if project_root.join("uv.lock").is_file() {
             cmd.env("UV_FROZEN", "1");
         }
     }
-    let stored_repo = env::var(MLX_HF_REPO_ENV).ok();
-    let fallback_repo = explicit_repo
-        .map(str::trim)
-        .filter(|repo| !repo.is_empty())
-        .or(DEFAULT_MLX_HF_REPO);
-    if let Some(repo) = resolve_mlx_hf_repo(stored_repo.as_deref(), fallback_repo) {
-        cmd.env(MLX_HF_REPO_ENV, repo);
-    }
+
+    // Both engine repos are always exported so download and separation jobs
+    // receive the exact same environment contract.
+    let stored_fission = env::var(STEM_FISSION_MLX_HF_REPO_ENV).ok();
+    let fission_repo = resolve_mlx_hf_repo(explicit_fission_repo, None)
+        .or_else(|| {
+            resolve_mlx_hf_repo(
+                stored_fission.as_deref(),
+                Some(DEFAULT_STEM_FISSION_MLX_HF_REPO),
+            )
+        })
+        .unwrap_or_else(|| DEFAULT_STEM_FISSION_MLX_HF_REPO.to_string());
+    cmd.env(STEM_FISSION_MLX_HF_REPO_ENV, fission_repo);
+
+    let stored_deformer = env::var(MLX_HF_REPO_ENV).ok();
+    let deformer_repo = resolve_mlx_hf_repo(explicit_deformer_repo, None)
+        .or_else(|| {
+            resolve_mlx_hf_repo(stored_deformer.as_deref(), Some(DEFAULT_DEFORMER_MLX_HF_REPO))
+        })
+        .unwrap_or_else(|| DEFAULT_DEFORMER_MLX_HF_REPO.to_string());
+    cmd.env(MLX_HF_REPO_ENV, deformer_repo);
+
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -798,18 +1079,89 @@ pub fn current_home() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    fn sample_options() -> SeparateOptions {
+    fn fission_options(model: ModelId) -> SeparateOptions {
         SeparateOptions {
             input: PathBuf::from("/music/My Track.mp3"),
-            out_dir: PathBuf::from("/music/My Track - deformer stems"),
-            model: ModelPreset::Fast,
+            out_dir: PathBuf::from("/music/My Track - stemlab"),
+            model,
+            quality: model.default_quality(),
+            overlap: OverlapPreset::Fast,
+            format: OutputFormat::Wav,
+            stems: model
+                .available_stems()
+                .iter()
+                .map(|s| s.cli_name.to_string())
+                .collect(),
+            skip_silent: true,
+            silence_db: SILENCE_DB,
+            fission_hf_repo: Some("jasperketon3/stem-fission-mlx".into()),
+            mlx_hf_repo: Some("jasperketon3/DeFormer-MLX".into()),
+        }
+    }
+
+    fn deformer_options(model: ModelId) -> SeparateOptions {
+        SeparateOptions {
+            input: PathBuf::from("/music/My Track.mp3"),
+            out_dir: PathBuf::from("/music/My Track - stemlab"),
+            model,
+            quality: FissionQuality::Medium,
             overlap: OverlapPreset::Fast,
             format: OutputFormat::Wav,
             stems: vec!["drums".into(), "bass".into(), "vocals".into(), "keys".into()],
             skip_silent: true,
             silence_db: SILENCE_DB,
+            fission_hf_repo: Some("jasperketon3/stem-fission-mlx".into()),
             mlx_hf_repo: Some("jasperketon3/DeFormer-MLX".into()),
         }
+    }
+
+    #[test]
+    fn unified_model_registry_has_all_five_ids_and_defaults() {
+        let ids: Vec<&str> = ModelId::ALL.iter().map(|m| m.cli_value()).collect();
+        assert_eq!(
+            ids,
+            vec!["fission-small", "fission-large", "fission-dereverb", "s", "m"]
+        );
+        assert_eq!(ModelId::from_cli_value("fission-small"), Some(ModelId::FissionSmall));
+        assert_eq!(ModelId::from_cli_value("FISSION-LARGE"), Some(ModelId::FissionLarge));
+        assert_eq!(
+            ModelId::from_cli_value("fission-dereverb"),
+            Some(ModelId::FissionDereverb)
+        );
+        assert_eq!(ModelId::from_cli_value("s"), Some(ModelId::DeformerS));
+        assert_eq!(ModelId::from_cli_value("m"), Some(ModelId::DeformerM));
+        assert_eq!(ModelId::from_cli_value("deformer-s"), Some(ModelId::DeformerS));
+        assert_eq!(ModelId::from_cli_value("banana"), None);
+
+        assert_eq!(ModelId::FissionSmall.default_quality(), FissionQuality::Medium);
+        assert_eq!(ModelId::FissionLarge.default_quality(), FissionQuality::High);
+        assert_eq!(ModelId::FissionDereverb.default_quality(), FissionQuality::Highest);
+        assert!(ModelId::FissionSmall.is_fission());
+        assert!(ModelId::DeformerM.is_deformer());
+        assert_eq!(ModelId::FissionSmall.display_name(), "v1-Small");
+        assert_eq!(ModelId::FissionDereverb.display_name(), "Vocal De-Reverb");
+        assert_eq!(ModelId::DeformerS.display_name(), "DeFormer-S");
+        assert_eq!(ModelId::DeformerS.license(), "CC-BY-NC-4.0");
+        assert_eq!(ModelId::FissionSmall.license(), "MIT");
+        assert_eq!(
+            ModelId::FissionLarge.header_subtitle(),
+            "4 stems · MIT · ~7 GB unified memory"
+        );
+        assert_eq!(ModelId::FissionSmall.download_size_label(), "~1.8 GB");
+        assert_eq!(ModelId::DeformerS.download_size_label(), "~88 MB");
+        let fission_names: Vec<&str> = ModelId::FissionLarge
+            .available_stems()
+            .iter()
+            .map(|s| s.cli_name)
+            .collect();
+        assert_eq!(fission_names, vec!["vocals", "drums", "bass", "other"]);
+        let dereverb_names: Vec<&str> = ModelId::FissionDereverb
+            .available_stems()
+            .iter()
+            .map(|s| s.cli_name)
+            .collect();
+        assert_eq!(dereverb_names, vec!["vocals", "reverb"]);
+        assert_eq!(ModelId::DeformerS.available_stems().len(), 12);
     }
 
     #[test]
@@ -828,30 +1180,30 @@ mod tests {
             .map(|s| s.cli_name)
             .collect();
         assert_eq!(core, vec!["drums", "bass", "vocals", "keys"]);
-        for spec in STEM_SPECS {
-            assert_eq!(stem_spec(spec.cli_name), Some(spec));
+        for spec in STEM_SPECS.iter().chain(FISSION_STEMS.iter()).chain(DEREVERB_STEMS.iter()) {
+            assert_eq!(stem_spec(spec.cli_name), Some(*spec));
         }
         assert_eq!(stem_spec("theremin"), None);
     }
 
     #[test]
-    fn default_output_dir_uses_deformer_stems_suffix() {
+    fn default_output_dir_uses_stemlab_suffix() {
         assert_eq!(
             default_output_dir(Path::new("/Music/Album/Track 01.flac")),
-            PathBuf::from("/Music/Album/Track 01 - deformer stems")
+            PathBuf::from("/Music/Album/Track 01 - stemlab")
         );
         assert_eq!(
             default_output_dir(Path::new("local.wav")),
-            PathBuf::from("local - deformer stems")
+            PathBuf::from("local - stemlab")
         );
     }
 
     #[test]
     fn mlx_hf_repo_resolution_prefers_env_then_default() {
-        assert_eq!(
-            DEFAULT_MLX_HF_REPO,
-            Some("jasperketon3/DeFormer-MLX")
-        );
+        assert_eq!(DEFAULT_MLX_HF_REPO, Some("jasperketon3/DeFormer-MLX"));
+        assert_eq!(DEFAULT_STEM_FISSION_MLX_HF_REPO, "jasperketon3/stem-fission-mlx");
+        assert_eq!(MLX_HF_REPO_ENV, "DEFORMER_MLX_HF_REPO");
+        assert_eq!(STEM_FISSION_MLX_HF_REPO_ENV, "STEM_FISSION_MLX_HF_REPO");
         assert_eq!(
             resolve_mlx_hf_repo(Some(" jake/DeFormer-MLX "), Some("fallback/DeFormer-MLX")),
             Some("jake/DeFormer-MLX".into())
@@ -866,42 +1218,152 @@ mod tests {
     }
 
     #[test]
-    fn cli_args_use_mlx_fp16_json_progress_and_skip_silent() {
-        let opts = sample_options();
+    fn cli_args_fission_small_defaults_all_stems() {
+        let opts = fission_options(ModelId::FissionSmall);
         let args = build_cli_args(&opts, Path::new("/repo"));
-        let expected_prefix = vec![
-            "run", "--project", "/repo", "deformer-stems", "--backend", "mlx", "--dtype", "fp16",
-            "--model", "s", "--overlap", "0.25", "--format", "wav", "--stems",
-            "drums,bass,vocals,keys", "--json-progress", "-o",
-            "/music/My Track - deformer stems", "--skip-silent", "--silence-db", "-55",
-            "--mlx-hf-repo", "jasperketon3/DeFormer-MLX",
-            "/music/My Track.mp3",
-        ];
-        assert_eq!(args, expected_prefix);
+        assert_eq!(
+            args,
+            vec![
+                "run",
+                "--project",
+                "/repo",
+                "deformer-stems",
+                "--backend",
+                "mlx",
+                "--json-progress",
+                "--model",
+                "fission-small",
+                "--quality",
+                "medium",
+                "--format",
+                "wav",
+                "--skip-silent",
+                "--silence-db",
+                "-55",
+                "--stem-fission-hf-repo",
+                "jasperketon3/stem-fission-mlx",
+                "-o",
+                "/music/My Track - stemlab",
+                "/music/My Track.mp3",
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "--stems"));
+        assert!(!args.iter().any(|a| a == "--dtype"));
+        assert!(!args.iter().any(|a| a == "--overlap"));
     }
 
     #[test]
-    fn cli_args_omits_skip_silent_when_disabled_and_supports_m_flac() {
-        let mut opts = sample_options();
-        opts.model = ModelPreset::HighQuality;
-        opts.overlap = OverlapPreset::Balanced;
+    fn cli_args_fission_large_passes_quality_subset_and_repo() {
+        let mut opts = fission_options(ModelId::FissionLarge);
+        opts.quality = FissionQuality::Highest;
         opts.format = OutputFormat::Flac;
+        opts.stems = vec!["vocals".into(), "drums".into()];
         opts.skip_silent = false;
-        opts.stems = vec!["sitar".into()];
+        opts.fission_hf_repo = Some("someone/stem-fission-mlx".into());
         let args = build_cli_args(&opts, Path::new("/repo"));
-        assert!(args.windows(2).any(|w| w == ["--model", "m"]));
-        assert!(args.windows(2).any(|w| w == ["--overlap", "0.5"]));
+        assert!(args.windows(2).any(|w| w == ["--model", "fission-large"]));
+        assert!(args.windows(2).any(|w| w == ["--quality", "highest"]));
         assert!(args.windows(2).any(|w| w == ["--format", "flac"]));
-        assert!(args.windows(2).any(|w| w == ["--stems", "sitar"]));
+        assert!(args.windows(2).any(|w| w == ["--stems", "vocals,drums"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--stem-fission-hf-repo", "someone/stem-fission-mlx"]));
         assert!(!args.iter().any(|a| a == "--skip-silent"));
         assert_eq!(args.last().map(String::as_str), Some("/music/My Track.mp3"));
     }
 
     #[test]
-    fn download_args_request_models_repo_and_json_progress() {
+    fn cli_args_fission_dereverb_uses_highest_and_dereverb_stems() {
+        let opts = fission_options(ModelId::FissionDereverb);
+        let args = build_cli_args(&opts, Path::new("/repo"));
+        assert!(args.windows(2).any(|w| w == ["--model", "fission-dereverb"]));
+        assert!(args.windows(2).any(|w| w == ["--quality", "highest"]));
+        assert!(args.windows(2).any(|w| w == ["--format", "wav"]));
+        assert!(args.windows(2).any(|w| w == ["--skip-silent", "--silence-db"]));
+        assert!(!args.iter().any(|a| a == "--stems"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--stem-fission-hf-repo", "jasperketon3/stem-fission-mlx"]));
+
+        let mut custom = fission_options(ModelId::FissionDereverb);
+        custom.stems = vec!["vocals".into()];
+        custom.quality = FissionQuality::High;
+        let args = build_cli_args(&custom, Path::new("/repo"));
+        assert!(args.windows(2).any(|w| w == ["--stems", "vocals"]));
+        assert!(args.windows(2).any(|w| w == ["--quality", "high"]));
+    }
+
+    #[test]
+    fn cli_args_deformer_s_uses_fp16_overlap_stems_and_repo() {
+        let opts = deformer_options(ModelId::DeformerS);
+        let args = build_cli_args(&opts, Path::new("/repo"));
+        assert_eq!(
+            args,
+            vec![
+                "run",
+                "--project",
+                "/repo",
+                "deformer-stems",
+                "--backend",
+                "mlx",
+                "--json-progress",
+                "--model",
+                "s",
+                "--dtype",
+                "fp16",
+                "--overlap",
+                "0.25",
+                "--format",
+                "wav",
+                "--mlx-hf-repo",
+                "jasperketon3/DeFormer-MLX",
+                "--stems",
+                "drums,bass,vocals,keys",
+                "--skip-silent",
+                "--silence-db",
+                "-55",
+                "-o",
+                "/music/My Track - stemlab",
+                "/music/My Track.mp3",
+            ]
+        );
+    }
+
+    #[test]
+    fn cli_args_deformer_m_supports_balanced_overlap_flac_and_no_skip() {
+        let mut opts = deformer_options(ModelId::DeformerM);
+        opts.overlap = OverlapPreset::Balanced;
+        opts.format = OutputFormat::Flac;
+        opts.skip_silent = false;
+        opts.stems = vec!["sitar".into()];
+        opts.mlx_hf_repo = Some("someone/DeFormer-MLX".into());
+        let args = build_cli_args(&opts, Path::new("/repo"));
+        assert!(args.windows(2).any(|w| w == ["--model", "m"]));
+        assert!(args.windows(2).any(|w| w == ["--dtype", "fp16"]));
+        assert!(args.windows(2).any(|w| w == ["--overlap", "0.5"]));
+        assert!(args.windows(2).any(|w| w == ["--format", "flac"]));
+        assert!(args.windows(2).any(|w| w == ["--stems", "sitar"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--mlx-hf-repo", "someone/DeFormer-MLX"]));
+        assert!(!args.iter().any(|a| a == "--skip-silent"));
+        assert!(!args.iter().any(|a| a == "--quality"));
+        assert_eq!(args.last().map(String::as_str), Some("/music/My Track.mp3"));
+    }
+
+    #[test]
+    fn download_args_support_all_five_ids_and_per_engine_repos() {
+        let all = vec![
+            "fission-small".to_string(),
+            "fission-large".to_string(),
+            "fission-dereverb".to_string(),
+            "s".to_string(),
+            "m".to_string(),
+        ];
         let args = build_download_args(
-            &["s".into(), "m".into()],
+            &all,
             Path::new("/repo"),
+            Some("jasperketon3/stem-fission-mlx"),
             Some("jasperketon3/DeFormer-MLX"),
         );
         assert_eq!(
@@ -913,26 +1375,46 @@ mod tests {
                 "deformer-stems",
                 "--download-only",
                 "--models",
-                "s,m",
+                "fission-small,fission-large,fission-dereverb,s,m",
                 "--json-progress",
+                "--stem-fission-hf-repo",
+                "jasperketon3/stem-fission-mlx",
                 "--mlx-hf-repo",
                 "jasperketon3/DeFormer-MLX",
             ]
         );
-        let minimal = build_download_args(&["s".into()], Path::new("/repo"), None);
-        assert!(!minimal.iter().any(|arg| arg == "--mlx-hf-repo"));
+
+        let fission_only = build_download_args(
+            &["fission-small".into()],
+            Path::new("/repo"),
+            Some("jake/fission"),
+            Some("jake/deformer"),
+        );
+        assert!(fission_only
+            .windows(2)
+            .any(|w| w == ["--stem-fission-hf-repo", "jake/fission"]));
+        assert!(!fission_only.iter().any(|a| a == "--mlx-hf-repo"));
+
+        let deformer_only =
+            build_download_args(&["m".into()], Path::new("/repo"), Some("jake/fission"), None);
+        assert!(deformer_only
+            .windows(2)
+            .any(|w| w == ["--mlx-hf-repo", "jasperketon3/DeFormer-MLX"]));
+        assert!(!deformer_only.iter().any(|a| a == "--stem-fission-hf-repo"));
     }
 
     #[test]
-    fn overlap_and_format_values() {
+    fn overlap_quality_and_format_values() {
         assert_eq!(OverlapPreset::Fast.cli_value(), "0.25");
         assert_eq!(OverlapPreset::Balanced.cli_value(), "0.5");
         assert_eq!(OverlapPreset::Draft.cli_value(), "0.0");
         assert_eq!(OutputFormat::Wav.cli_value(), "wav");
         assert_eq!(OutputFormat::Flac.cli_value(), "flac");
         assert_eq!(OutputFormat::Mp3.cli_value(), "mp3");
-        assert_eq!(ModelPreset::Fast.cli_value(), "s");
-        assert_eq!(ModelPreset::HighQuality.cli_value(), "m");
+        assert_eq!(FissionQuality::Medium.cli_value(), "medium");
+        assert_eq!(FissionQuality::High.cli_value(), "high");
+        assert_eq!(FissionQuality::Highest.cli_value(), "highest");
+        assert_eq!(FissionQuality::from_cli_value("HIGHEST"), Some(FissionQuality::Highest));
     }
 
     #[test]
@@ -1002,18 +1484,18 @@ mod tests {
         );
 
         let download = parse_progress_line(
-            r#"{"event":"download","model":"s","filename":"deformer_s_fp16.safetensors","bytes_downloaded":48863616,"bytes_total":92061312,"percent":53.08,"file_index":1,"file_count":2}"#,
+            r#"{"event":"download","model":"fission-large","filename":"stem_fission_v1_large_encoder.safetensors","bytes_downloaded":48863616,"bytes_total":92061312,"percent":53.08,"file_index":1,"file_count":5}"#,
         );
         assert_eq!(
             download,
             Some(BackendEvent::Download {
-                model: "s".into(),
-                filename: "deformer_s_fp16.safetensors".into(),
+                model: "fission-large".into(),
+                filename: "stem_fission_v1_large_encoder.safetensors".into(),
                 bytes_downloaded: 48863616,
                 bytes_total: Some(92061312),
                 percent: Some(53.08),
                 file_index: 1,
-                file_count: 2,
+                file_count: 5,
             })
         );
 
@@ -1101,7 +1583,7 @@ mod tests {
 
     #[test]
     fn find_in_path_finds_executable() {
-        let base = env::temp_dir().join(format!("deformer-path-test-{}", std::process::id()));
+        let base = env::temp_dir().join(format!("stemlab-path-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let bin = base.join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -1127,7 +1609,7 @@ mod tests {
 
     #[test]
     fn resolve_root_prefers_env_override() {
-        let base = env::temp_dir().join(format!("deformer-root-test-{}", std::process::id()));
+        let base = env::temp_dir().join(format!("stemlab-root-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let env_repo = fake_checkout(&base.join("env"));
         let manifest_repo = fake_checkout(&base.join("manifest"));
@@ -1135,7 +1617,7 @@ mod tests {
 
         let resolved = resolve_backend_root(
             Some(env_repo.to_str().unwrap()),
-            Path::new("/nonexistent/deformer-app"),
+            Path::new("/nonexistent/stemlab"),
             Some(&manifest_dir),
             None,
         )
@@ -1146,13 +1628,13 @@ mod tests {
 
     #[test]
     fn resolve_root_falls_back_to_compiled_manifest_and_exe_ancestors() {
-        let base = env::temp_dir().join(format!("deformer-root-test2-{}", std::process::id()));
+        let base = env::temp_dir().join(format!("stemlab-root-test2-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let manifest_repo = fake_checkout(&base.join("manifest"));
         let manifest_dir = manifest_repo.join("app");
         let resolved = resolve_backend_root(
             Some("/does/not/exist"),
-            Path::new("/nope/deformer-app"),
+            Path::new("/nope/stemlab"),
             Some(&manifest_dir),
             None,
         )
@@ -1160,13 +1642,12 @@ mod tests {
         assert_eq!(resolved, canonical(&manifest_repo));
 
         let bundle_repo = fake_checkout(&base.join("bundle"));
-        let exe = bundle_repo
-            .join("dist/DeFormer.app/Contents/MacOS/deformer-app");
+        let exe = bundle_repo.join("dist/StemLab.app/Contents/MacOS/stemlab");
         let resolved = resolve_backend_root(None, &exe, None, None).unwrap();
         assert_eq!(resolved, canonical(&bundle_repo));
 
         assert_eq!(
-            resolve_backend_root(None, Path::new("/nope/deformer-app"), None, None),
+            resolve_backend_root(None, Path::new("/nope/stemlab"), None, None),
             None
         );
         let _ = fs::remove_dir_all(&base);
@@ -1174,11 +1655,11 @@ mod tests {
 
     #[test]
     fn resolve_launch_prefers_env_then_bundle_then_dev() {
-        let base = env::temp_dir().join(format!("deformer-launch-test-{}", std::process::id()));
+        let base = env::temp_dir().join(format!("stemlab-launch-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
-        // Fake app bundle: DeFormer.app/Contents/{MacOS,Resources/{backend,bin}}
-        let app = base.join("DeFormer.app");
+        // Fake app bundle: StemLab.app/Contents/{MacOS,Resources/{backend,bin}}
+        let app = base.join("StemLab.app");
         let macos = app.join("Contents/MacOS");
         let resources = app.join("Contents/Resources");
         let backend = resources.join("backend");
@@ -1192,9 +1673,16 @@ mod tests {
         let mut perms = fs::metadata(&bundled_uv).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&bundled_uv, perms).unwrap();
-        let exe = macos.join("deformer-app");
+        let exe = macos.join("stemlab");
 
-        let launched = resolve_backend_launch(None, &exe, Some(Path::new("/nonexistent/app")), None, "/usr/bin:/bin").unwrap();
+        let launched = resolve_backend_launch(
+            None,
+            &exe,
+            Some(Path::new("/nonexistent/app")),
+            None,
+            "/usr/bin:/bin",
+        )
+        .unwrap();
         assert_eq!(launched.root, canonical(&backend));
         assert_eq!(launched.uv_path, bundled_uv);
         assert!(launched.bundled);
@@ -1219,7 +1707,7 @@ mod tests {
         let path_env = format!("{}:/usr/bin:/bin", dev_bin.display());
         let launched_dev = resolve_backend_launch(
             None,
-            Path::new("/nonexistent/deformer-app"),
+            Path::new("/nonexistent/stemlab"),
             Some(&dev_repo.join("app")),
             None,
             &path_env,
@@ -1234,7 +1722,6 @@ mod tests {
 
     #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
         fs::write(&path, body).unwrap();
         let mut perms = fs::metadata(&path).unwrap().permissions();
@@ -1243,31 +1730,7 @@ mod tests {
         path
     }
 
-    #[test]
-    fn spawn_backend_streams_json_events_before_exit() {
-        let base = env::temp_dir().join(format!(
-            "deformer-spawn-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&base).unwrap();
-        let script = write_script(
-            &base,
-            "fake-uv",
-            r#"#!/bin/sh
-echo '{"event":"stage","stage":"loading","message":"Loading cached MLX weights..."}'
-echo '{"event":"progress","window":7,"total_windows":70,"elapsed_s":12.5}'
-echo '{"event":"done","out_dir":"/tmp/out","elapsed_s":99.5,"written":9,"skipped":3}'
-exit 0
-"#,
-        );
-
-        let running = spawn_backend(&script, &sample_options(), &base, "/usr/bin:/bin", None).unwrap();
-        assert!(running.pid > 0);
-
+    fn read_until_exit(running: RunningBackend) -> (Vec<BackendEvent>, Vec<String>, Option<(bool, Option<i32>)>) {
         let mut events = Vec::new();
         let mut stderr_lines = Vec::new();
         let mut exit_status = None;
@@ -1287,7 +1750,42 @@ exit 0
                 Err(_) => continue,
             }
         }
+        (events, stderr_lines, exit_status)
+    }
 
+    #[test]
+    fn spawn_backend_streams_json_events_before_exit() {
+        let base = env::temp_dir().join(format!(
+            "stemlab-spawn-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let script = write_script(
+            &base,
+            "fake-uv",
+            r#"#!/bin/sh
+echo '{"event":"stage","stage":"loading","message":"Loading cached MLX weights..."}'
+echo '{"event":"progress","window":7,"total_windows":70,"elapsed_s":12.5}'
+echo '{"event":"done","out_dir":"/tmp/out","elapsed_s":99.5,"written":9,"skipped":3}'
+exit 0
+"#,
+        );
+
+        let running = spawn_backend(
+            &script,
+            &fission_options(ModelId::FissionSmall),
+            &base,
+            "/usr/bin:/bin",
+            None,
+        )
+        .unwrap();
+        assert!(running.pid > 0);
+
+        let (events, stderr_lines, exit_status) = read_until_exit(running);
         assert_eq!(exit_status, Some((true, Some(0))), "stderr: {stderr_lines:?}");
         assert_eq!(events.len(), 3);
         assert!(matches!(&events[0], BackendEvent::Stage { stage, .. } if stage == "loading"));
@@ -1303,9 +1801,129 @@ exit 0
     }
 
     #[test]
+    fn spawn_backend_passes_all_five_models_and_repo_env_vars() {
+        let base = env::temp_dir().join(format!(
+            "stemlab-spawn-args-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let record = base.join("record.txt");
+        let script_body = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+printf 'ENV_FISSION=%s\n' "$STEM_FISSION_MLX_HF_REPO" >> "{}"
+printf 'ENV_DEFORMER=%s\n' "$DEFORMER_MLX_HF_REPO" >> "{}"
+echo '{{"event":"done","out_dir":"/tmp/out","elapsed_s":1.0,"written":4,"skipped":0}}'
+exit 0
+"#,
+            record.display(),
+            record.display(),
+            record.display()
+        );
+        let script = write_script(&base, "fake-uv", &script_body);
+
+        // Fission models
+        for model in ModelId::FISSION_MODELS {
+            let mut opts = fission_options(model);
+            opts.fission_hf_repo = Some("someone/stem-fission-mlx".into());
+            opts.mlx_hf_repo = Some("someone/DeFormer-MLX".into());
+            let running =
+                spawn_backend(&script, &opts, &base, "/usr/bin:/bin", None).unwrap();
+            let (_, _, exit) = read_until_exit(running);
+            assert_eq!(exit, Some((true, Some(0))));
+            let recorded = fs::read_to_string(&record).unwrap();
+            let lines: Vec<&str> = recorded.lines().collect();
+            assert!(lines.windows(2).any(|w| w == ["--model", model.cli_value()]));
+            assert!(lines.windows(2).any(|w| w == ["--stem-fission-hf-repo", "someone/stem-fission-mlx"]));
+            assert!(lines.contains(&"ENV_FISSION=someone/stem-fission-mlx"), "{lines:?}");
+            assert!(lines.contains(&"ENV_DEFORMER=someone/DeFormer-MLX"), "{lines:?}");
+        }
+
+        // DeFormer models
+        for model in ModelId::DEFORMER_MODELS {
+            let mut opts = deformer_options(model);
+            opts.fission_hf_repo = Some("someone/stem-fission-mlx".into());
+            opts.mlx_hf_repo = Some("someone/DeFormer-MLX".into());
+            let running =
+                spawn_backend(&script, &opts, &base, "/usr/bin:/bin", None).unwrap();
+            let (_, _, exit) = read_until_exit(running);
+            assert_eq!(exit, Some((true, Some(0))));
+            let recorded = fs::read_to_string(&record).unwrap();
+            let lines: Vec<&str> = recorded.lines().collect();
+            assert!(lines.windows(2).any(|w| w == ["--model", model.cli_value()]));
+            assert!(lines.windows(2).any(|w| w == ["--dtype", "fp16"]));
+            assert!(lines.windows(2).any(|w| w == ["--mlx-hf-repo", "someone/DeFormer-MLX"]));
+            assert!(lines.contains(&"ENV_FISSION=someone/stem-fission-mlx"), "{lines:?}");
+            assert!(lines.contains(&"ENV_DEFORMER=someone/DeFormer-MLX"), "{lines:?}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spawn_download_passes_models_and_repo_env_vars() {
+        let base = env::temp_dir().join(format!(
+            "stemlab-spawn-download-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let record = base.join("record.txt");
+        let script_body = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+printf 'ENV_FISSION=%s\n' "$STEM_FISSION_MLX_HF_REPO" >> "{}"
+printf 'ENV_DEFORMER=%s\n' "$DEFORMER_MLX_HF_REPO" >> "{}"
+echo '{{"event":"download","model":"fission-small","filename":"stem_fission_v1_small.config.json","bytes_downloaded":10,"bytes_total":10,"percent":100.0,"file_index":1,"file_count":1}}'
+echo '{{"event":"done","out_dir":"","elapsed_s":0.5,"written":0,"skipped":0}}'
+exit 0
+"#,
+            record.display(),
+            record.display(),
+            record.display()
+        );
+        let script = write_script(&base, "fake-uv", &script_body);
+        let models = vec![
+            "fission-small".to_string(),
+            "fission-large".to_string(),
+            "fission-dereverb".to_string(),
+            "s".to_string(),
+            "m".to_string(),
+        ];
+        let running = spawn_download(
+            &script,
+            &models,
+            &base,
+            "/usr/bin:/bin",
+            None,
+            Some("someone/stem-fission-mlx"),
+            Some("someone/DeFormer-MLX"),
+        )
+        .unwrap();
+        let (events, _, exit) = read_until_exit(running);
+        assert_eq!(exit, Some((true, Some(0))));
+        assert!(matches!(events.first(), Some(BackendEvent::Download { model, .. }) if model == "fission-small"));
+        let recorded = fs::read_to_string(&record).unwrap();
+        assert!(recorded.contains("--download-only"));
+        assert!(recorded.contains("fission-small,fission-large,fission-dereverb,s,m"));
+        assert!(recorded.contains("ENV_FISSION=someone/stem-fission-mlx"));
+        assert!(recorded.contains("ENV_DEFORMER=someone/DeFormer-MLX"));
+        assert!(recorded.contains("--stem-fission-hf-repo\nsomeone/stem-fission-mlx"));
+        assert!(recorded.contains("--mlx-hf-repo\nsomeone/DeFormer-MLX"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn spawn_backend_reports_nonzero_exit_and_stderr() {
         let base = env::temp_dir().join(format!(
-            "deformer-spawn-fail-{}-{}",
+            "stemlab-spawn-fail-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1323,29 +1941,18 @@ exit 3
 "#,
         );
 
-        let running = spawn_backend(&script, &sample_options(), &base, "/usr/bin:/bin", None).unwrap();
-        let mut lines = Vec::new();
-        let mut stderr_lines = Vec::new();
-        let mut exit_status = None;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            match running.rx.recv_timeout(std::time::Duration::from_millis(250)) {
-                Ok(BackendMsg::Line(line)) => lines.push(line),
-                Ok(BackendMsg::Stderr(line)) => stderr_lines.push(line),
-                Ok(BackendMsg::Exited { success, code }) => {
-                    exit_status = Some((success, code));
-                    break;
-                }
-                Err(_) => continue,
-            }
-        }
+        let running = spawn_backend(
+            &script,
+            &fission_options(ModelId::FissionSmall),
+            &base,
+            "/usr/bin:/bin",
+            None,
+        )
+        .unwrap();
+        let (events, stderr_lines, exit_status) = read_until_exit(running);
         assert_eq!(exit_status, Some((false, Some(3))));
-        assert_eq!(
-            lines.iter().filter_map(|l| parse_progress_line(l)).collect::<Vec<_>>(),
-            vec![BackendEvent::Error { message: "boom".into() }]
-        );
+        assert_eq!(events, vec![BackendEvent::Error { message: "boom".into() }]);
         assert!(stderr_lines.iter().any(|l| l.contains("backend diagnostic")));
         let _ = fs::remove_dir_all(&base);
     }
-
 }
