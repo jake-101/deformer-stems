@@ -26,19 +26,46 @@ from .checkpoints import (
     resolve_mlx_direct_checkpoint,
 )
 from .separator import VALID_BACKENDS, VALID_DEVICES, VALID_DTYPES, VALID_STEMS, ManagedSeparator
+from .stem_fission_checkpoints import (
+    STEM_FISSION_CLI_MODELS,
+    STEM_FISSION_MLX_HF_REPO_ENV,
+    STEM_FISSION_QUALITIES,
+    get_stem_fission_hf_repo,
+    get_stem_fission_spec,
+    is_stem_fission_model,
+    prefetch_stem_fission_models,
+    resolve_stem_fission_checkpoint,
+    stem_fission_needs_download,
+)
+
+DEFORMER_MODEL_PRESETS: tuple[str, ...] = tuple(MODEL_PRESETS.keys())
+DEFORMER_MODEL_ALIASES: dict[str, str] = {
+    "deformer-s": "s",
+    "deformer-m": "m",
+}
+MODEL_CHOICES: tuple[str, ...] = (
+    "s",
+    "deformer-s",
+    "m",
+    "deformer-m",
+    "paper",
+    "paper_adv",
+    *STEM_FISSION_CLI_MODELS,
+)
 
 
-def parse_stems_arg(raw: str | None) -> list[str]:
+def parse_stems_arg(raw: str | None, valid: Sequence[str] | None = None) -> list[str]:
     """Parse and validate a comma-separated `--stems` string."""
+    valid_stems = tuple(valid) if valid is not None else VALID_STEMS
     if raw is None:
-        return list(VALID_STEMS)
+        return list(valid_stems)
     names = [part.strip() for part in raw.split(",") if part.strip()]
     if not names:
         raise ValueError("--stems must specify at least one valid stem name")
-    invalid = [n for n in names if n not in VALID_STEMS]
+    invalid = [n for n in names if n not in valid_stems]
     if invalid:
         raise ValueError(
-            f"Unknown stem(s): {', '.join(invalid)}. Valid stems: {', '.join(VALID_STEMS)}"
+            f"Unknown stem(s): {', '.join(invalid)}. Valid stems: {', '.join(valid_stems)}"
         )
     # Preserve user order while deduplicating.
     deduped: list[str] = []
@@ -69,7 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="deformer-stems",
         description=(
-            "Separate music into up to 12 instrument stems locally using Meta FAIR's DeFormer."
+            "Separate music into stems locally using Meta FAIR's DeFormer or Stem Fission "
+            "on Apple Silicon."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -92,9 +120,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--model",
-        choices=list(MODEL_PRESETS.keys()),
+        choices=list(MODEL_CHOICES),
         default=DEFAULT_MODEL,
-        help="Model checkpoint preset (ignored if --ckpt is provided).",
+        help=(
+            "Model preset: DeFormer 's'/'deformer-s', 'm'/'deformer-m', 'paper', "
+            "'paper_adv', or Stem Fission 'fission-small', 'fission-large', "
+            "'fission-dereverb' (ignored if --ckpt is provided for DeFormer)."
+        ),
     )
     parser.add_argument(
         "--ckpt",
@@ -111,9 +143,40 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--stem-fission-hf-repo",
+        default=None,
+        help=(
+            "Hugging Face repo with pre-converted Stem Fission MLX weights "
+            "(default: jasperketon3/stem-fission-mlx). Overrides "
+            f"{STEM_FISSION_MLX_HF_REPO_ENV}."
+        ),
+    )
+    parser.add_argument(
+        "--quality",
+        choices=list(STEM_FISSION_QUALITIES),
+        default=None,
+        help=(
+            "Stem Fission quality preset (medium, high, highest). Defaults to "
+            "medium for fission-small and highest for fission-large / fission-dereverb."
+        ),
+    )
+    parser.add_argument(
+        "--save-ir",
+        action="store_true",
+        default=False,
+        help=(
+            "For fission-dereverb only: estimate the room/plate convolution impulse "
+            "response from the separated (vocals, reverb) stems and write ir.wav."
+        ),
+    )
+    parser.add_argument(
         "--stems",
         default=None,
-        help=f"Comma-separated subset of stems to output. Choices: {','.join(VALID_STEMS)}.",
+        help=(
+            "Comma-separated subset of stems to output. DeFormer choices: "
+            f"{','.join(VALID_STEMS)}; Stem Fission choices depend on --model "
+            "(vocals,drums,bass,other or vocals,reverb)."
+        ),
     )
     parser.add_argument(
         "--format",
@@ -187,7 +250,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Comma-separated MLX presets to download with --download-only "
-            "(e.g. 's', 'm', or 's,m' for both). Overrides --model."
+            "(any combination of s, m, fission-small, fission-large, "
+            "fission-dereverb). Overrides --model."
         ),
     )
     return parser
@@ -197,6 +261,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse and validate CLI arguments."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    args.model = DEFORMER_MODEL_ALIASES.get(args.model, args.model)
+    if args.save_ir and args.model != "fission-dereverb":
+        parser.error("--save-ir is only supported with --model fission-dereverb")
 
     if not (0.0 <= args.overlap < 1.0):
         parser.error(f"--overlap must be in [0.0, 1.0), got {args.overlap}")
@@ -204,6 +271,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error(f"--batch-size must be >= 1, got {args.batch_size}")
     if args.models is not None and not args.download_only:
         parser.error("--models requires --download-only")
+    allowed_download = [*MLX_HF_DIRECT_PRESETS, *STEM_FISSION_CLI_MODELS]
     args.download_model_list = []
     if args.download_only:
         raw_models = args.models if args.models is not None else args.model
@@ -212,20 +280,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             name = part.strip().lower()
             if not name:
                 continue
-            if name not in MLX_HF_DIRECT_PRESETS:
+            name = DEFORMER_MODEL_ALIASES.get(name, name)
+            if name not in allowed_download:
                 parser.error(
                     f"--download-only only supports MLX presets "
-                    f"{', '.join(MLX_HF_DIRECT_PRESETS)}; got {name!r}"
+                    f"{', '.join(allowed_download)}; got {name!r}"
                 )
             if name not in requested:
                 requested.append(name)
         if not requested:
-            parser.error("--download-only requires at least one model preset (s or m)")
+            parser.error(
+                "--download-only requires at least one model preset "
+                f"({', '.join(allowed_download)})"
+            )
         args.download_model_list = requested
     elif not args.inputs:
         parser.error("the following arguments are required: inputs")
     try:
-        args.stem_list = parse_stems_arg(args.stems)
+        if is_stem_fission_model(args.model):
+            spec = get_stem_fission_spec(args.model)
+            args.stem_list = parse_stems_arg(args.stems, valid=spec.stems)
+        else:
+            args.stem_list = parse_stems_arg(args.stems)
     except ValueError as exc:
         parser.error(str(exc))
     return args
@@ -335,52 +411,95 @@ class JsonProgressEmitter:
         self.emit({"event": "error", "message": str(message)})
 
 
+def _download_label(model: str) -> str:
+    if is_stem_fission_model(model):
+        return f"Stem Fission {get_stem_fission_spec(model).upstream_model}"
+    return f"DeFormer-{model.upper()}"
+
+
+def _bundle_total_bytes(bundle: Any) -> int:
+    if hasattr(bundle, "all_paths"):
+        return sum(Path(p).stat().st_size for p in bundle.all_paths)
+    return bundle.weights_path.stat().st_size + bundle.config_path.stat().st_size
+
+
 def _run_download(args: argparse.Namespace, emitter: JsonProgressEmitter | None = None) -> None:
     """Download selected MLX model bundles from Hugging Face into the cache."""
     models: list[str] = list(getattr(args, "download_model_list", []) or [])
-    repo = get_mlx_hf_repo(getattr(args, "mlx_hf_repo", None))
-    repo_label = repo or "Hugging Face"
+    deformer_models = [m for m in models if m in MLX_HF_DIRECT_PRESETS]
+    fission_models = [m for m in models if m in STEM_FISSION_CLI_MODELS]
+    deformer_repo = get_mlx_hf_repo(getattr(args, "mlx_hf_repo", None))
+    fission_repo = get_stem_fission_hf_repo(getattr(args, "stem_fission_hf_repo", None))
+    if deformer_models and fission_models:
+        repo_label = " + ".join(x for x in (deformer_repo, fission_repo) if x) or "Hugging Face"
+    elif fission_models:
+        repo_label = fission_repo or "facebook/stem-fission"
+    else:
+        repo_label = deformer_repo or "Hugging Face"
     cache_mlx = get_cache_dir() / "mlx"
-    labels = " + ".join(f"DeFormer-{m.upper()}" for m in models)
+    labels = " + ".join(_download_label(m) for m in models)
     started = time.perf_counter()
 
+    last_pct: dict[str, int] = {}
     if emitter is not None:
         emitter.stage(
             "downloading",
             f"Downloading {labels} MLX weights from {repo_label}...",
         )
-        last_pct: dict[str, int] = {}
 
-        def _cb(model: str, filename: str, downloaded: int, total: int | None, idx: int, count: int) -> None:
+    def _cb(model: str, filename: str, downloaded: int, total: int | None, idx: int, count: int) -> None:
+        if emitter is not None:
             pct = (downloaded * 100.0 / total) if total else None
             emitter.download(model, filename, downloaded, total, pct, idx, count)
+            return
+        pct = int(downloaded * 100.0 / total) if total else None
+        if pct is None:
+            return
+        bucket = pct // 10
+        if last_pct.get(filename) != bucket:
+            last_pct[filename] = bucket
+            print(f"  {filename}: {pct:3d}% ({downloaded / (1024 * 1024):.1f} MiB)", flush=True)
 
-    else:
+    if emitter is None:
         print(f"Downloading {labels} MLX weights from {repo_label} into {cache_mlx}...")
-        last_pct = {}
 
-        def _cb(model: str, filename: str, downloaded: int, total: int | None, idx: int, count: int) -> None:
-            pct = int(downloaded * 100.0 / total) if total else None
-            if pct is None:
-                return
-            bucket = pct // 10
-            if last_pct.get(filename) != bucket:
-                last_pct[filename] = bucket
-                print(f"  {filename}: {pct:3d}% ({downloaded / (1024 * 1024):.1f} MiB)", flush=True)
-
-    files = prefetch_mlx_models(
-        models,
-        repo=repo,
-        progress_callback=_cb,
+    total_files = len(deformer_models) * 2 + sum(
+        len(get_stem_fission_spec(m).required_filenames) for m in fission_models
     )
+    files: dict[str, Any] = {}
+
+    if deformer_models:
+
+        def _deformer_cb(model: str, filename: str, downloaded: int, total: int | None, idx: int, count: int) -> None:
+            _cb(model, filename, downloaded, total, idx, total_files or count)
+
+        files.update(
+            prefetch_mlx_models(
+                deformer_models,
+                repo=deformer_repo,
+                progress_callback=_deformer_cb,
+            )
+        )
+
+    if fission_models:
+        offset = len(deformer_models) * 2
+
+        def _fission_cb(model: str, filename: str, downloaded: int, total: int | None, idx: int, count: int) -> None:
+            _cb(model, filename, downloaded, total, idx + offset, total_files or count)
+
+        files.update(
+            prefetch_stem_fission_models(
+                fission_models,
+                repo=fission_repo,
+                progress_callback=_fission_cb,
+            )
+        )
+
     elapsed = time.perf_counter() - started
     if emitter is not None:
         emitter.done(cache_mlx, elapsed, 0, 0)
     else:
-        total_bytes = sum(
-            f.weights_path.stat().st_size + f.config_path.stat().st_size
-            for f in files.values()
-        )
+        total_bytes = sum(_bundle_total_bytes(f) for f in files.values())
         print(
             f"Downloaded {len(files)} MLX model(s) ({total_bytes / (1024 * 1024):.1f} MiB total) "
             f"to {cache_mlx} in {elapsed:.1f}s."
@@ -429,11 +548,239 @@ def _uses_direct_mlx(args: argparse.Namespace) -> bool:
     return mlx_is_available()
 
 
+def _run_stem_fission_separation(
+    args: argparse.Namespace,
+    inputs: list[Path],
+    emitter: JsonProgressEmitter | None = None,
+) -> None:
+    if args.ckpt is not None:
+        raise RuntimeError("--ckpt is only supported for DeFormer models, not Stem Fission")
+    if args.backend == "torch":
+        raise RuntimeError(
+            "Stem Fission is implemented with Apple MLX; use --backend mlx or --backend auto"
+        )
+    from .stem_fission_mlx import StemFissionMLXSeparator, extract_convolution_ir
+
+    spec = get_stem_fission_spec(args.model)
+    repo = get_stem_fission_hf_repo(getattr(args, "stem_fission_hf_repo", None))
+    cache_dir = get_cache_dir()
+    needs_download = stem_fission_needs_download(args.model, cache_dir=cache_dir)
+
+    if emitter is not None and needs_download:
+        emitter.stage(
+            "downloading",
+            f"Downloading MLX weights for Stem Fission {spec.upstream_model} "
+            f"from {repo or 'facebook/stem-fission'}...",
+        )
+
+    if needs_download:
+        file_count = len(spec.required_filenames)
+        file_positions = {
+            filename: (i, file_count)
+            for i, filename in enumerate(spec.required_filenames, start=1)
+        }
+        last_pct: dict[str, int] = {}
+
+        def _progress(model: str, filename: str, downloaded: int, total: int | None, idx: int, count: int) -> None:
+            if emitter is not None:
+                pct = (downloaded * 100.0 / total) if total else None
+                emitter.download(model, filename, downloaded, total, pct, idx, count)
+                return
+            pct_v = int(downloaded * 100.0 / total) if total else None
+            if pct_v is None:
+                return
+            bucket = pct_v // 10
+            if last_pct.get(filename) != bucket:
+                last_pct[filename] = bucket
+                sys.stderr.write(
+                    f"  {filename}: {pct_v:3d}% ({downloaded / (1024 * 1024):.1f} MiB)\n"
+                )
+                sys.stderr.flush()
+
+        # The resolver callback uses the global index within the model files.
+        def _resolve_cb(model: str, filename: str, downloaded: int, total: int | None, idx: int, count: int) -> None:
+            fixed_idx, fixed_count = file_positions.get(filename, (idx, file_count))
+            _progress(model, filename, downloaded, total, fixed_idx, fixed_count)
+
+        resolve_stem_fission_checkpoint(
+            args.model,
+            repo=repo,
+            cache_dir=cache_dir,
+            progress_callback=_resolve_cb,
+        )
+
+    if emitter is not None:
+        emitter.stage(
+            "loading",
+            f"Loading MLX weights for Stem Fission {spec.upstream_model}...",
+        )
+    else:
+        sys.stderr.write(
+            f"[deformer-stems] Loading Stem Fission {spec.upstream_model} MLX weights...\n"
+        )
+        sys.stderr.flush()
+
+    import mlx.core as mx
+
+    prev_device = mx.default_device()
+    try:
+        if args.device == "cpu":
+            mx.set_default_device(mx.cpu)
+            device_used = "mlx-cpu"
+        else:
+            try:
+                mx.set_default_device(mx.gpu)
+            except Exception:
+                pass
+            device_used = "mlx-gpu"
+        separator = StemFissionMLXSeparator.from_cache(
+            args.model,
+            stems=args.stem_list,
+            quality=args.quality,
+            cache_dir=cache_dir,
+            dtype=args.dtype,
+        )
+        multi_input = len(inputs) > 1
+        for input_path in inputs:
+            out_dir = resolve_output_dir(input_path, args.out, multi_input=multi_input)
+            if emitter is not None:
+                emitter.stage("decoding", f"Decoding {input_path.name}...")
+            wav, sample_rate = read_audio(input_path)
+            duration = wav.shape[-1] / sample_rate
+            if emitter is not None:
+                emitter.begin_separating()
+                emitter.stage(
+                    "separating",
+                    f"Separating {input_path.name} ({duration:.1f}s at {sample_rate} Hz)...",
+                )
+                progress_callback = emitter.progress
+            else:
+                progress_callback = None
+                print(
+                    f"\nSeparating: {input_path} "
+                    f"({duration:.2f}s, {sample_rate} Hz, {wav.shape[0]} ch) -> {out_dir}"
+                )
+
+            requested_stems = list(args.stem_list)
+            save_ir = bool(getattr(args, "save_ir", False))
+            if save_ir and args.model != "fission-dereverb":
+                raise RuntimeError("--save-ir is only supported with --model fission-dereverb")
+            separation_stems = list(requested_stems)
+            if save_ir:
+                for needed in ("vocals", "reverb"):
+                    if needed not in separation_stems:
+                        separation_stems.append(needed)
+
+            t0 = time.perf_counter()
+            result = separator.separate(
+                wav,
+                sample_rate,
+                stems=separation_stems,
+                progress_callback=progress_callback,
+            )
+            elapsed = time.perf_counter() - t0
+
+            ir_wav = None
+            if save_ir:
+                ir_wav = extract_convolution_ir(
+                    result["vocals"],
+                    result["reverb"],
+                    sample_rate,
+                    ir_duration_s=2.5,
+                )
+
+            if emitter is not None:
+                emitter.stage("writing", f"Writing stems to {out_dir}...")
+            stats: list[StemStats] = []
+            written = 0
+            skipped = 0
+            for stem_name in requested_stems:
+                stem_wav = result[stem_name]
+                rms_db, peak_db = compute_level_stats(stem_wav)
+                if args.skip_silent and rms_db < args.silence_db:
+                    stats.append(
+                        StemStats(
+                            name=stem_name,
+                            rms_db=rms_db,
+                            peak_db=peak_db,
+                            output_path=None,
+                            skipped=True,
+                        )
+                    )
+                    skipped += 1
+                    if emitter is not None:
+                        emitter.stem(stem_name, None, rms_db, peak_db, True)
+                    continue
+                out_path = out_dir / f"{stem_name}.{args.output_format}"
+                write_audio(out_path, stem_wav, sample_rate, fmt=args.output_format)
+                stats.append(
+                    StemStats(
+                        name=stem_name,
+                        rms_db=rms_db,
+                        peak_db=peak_db,
+                        output_path=out_path,
+                        skipped=False,
+                    )
+                )
+                written += 1
+                if emitter is not None:
+                    emitter.stem(stem_name, out_path, rms_db, peak_db, False)
+
+            if ir_wav is not None:
+                ir_rms_db, ir_peak_db = compute_level_stats(ir_wav)
+                if args.skip_silent and ir_rms_db < args.silence_db:
+                    stats.append(
+                        StemStats(
+                            name="ir",
+                            rms_db=ir_rms_db,
+                            peak_db=ir_peak_db,
+                            output_path=None,
+                            skipped=True,
+                        )
+                    )
+                    skipped += 1
+                    if emitter is not None:
+                        emitter.stem("ir", None, ir_rms_db, ir_peak_db, True)
+                else:
+                    # Convolution reverb IRs are always written as WAV for DAWs.
+                    ir_path = out_dir / "ir.wav"
+                    write_audio(ir_path, ir_wav, sample_rate, fmt="wav")
+                    stats.append(
+                        StemStats(
+                            name="ir",
+                            rms_db=ir_rms_db,
+                            peak_db=ir_peak_db,
+                            output_path=ir_path,
+                            skipped=False,
+                        )
+                    )
+                    written += 1
+                    if emitter is not None:
+                        emitter.stem("ir", ir_path, ir_rms_db, ir_peak_db, False)
+
+            if emitter is not None:
+                emitter.done(out_dir, emitter.elapsed_since_separating(), written, skipped)
+            else:
+                print(
+                    f"Done in {elapsed:.2f}s "
+                    f"(backend=mlx, device={device_used}, dtype={separator.dtype_name}):"
+                )
+                print(format_summary_table(stats))
+    finally:
+        try:
+            mx.set_default_device(prev_device)
+        except Exception:
+            pass
+
+
 def _run_separation(
     args: argparse.Namespace,
     inputs: list[Path],
     emitter: JsonProgressEmitter | None = None,
 ) -> None:
+    if is_stem_fission_model(args.model):
+        _run_stem_fission_separation(args, inputs, emitter)
+        return
     hf_repo = get_mlx_hf_repo(getattr(args, "mlx_hf_repo", None))
     direct_files = None
     direct_attempted = False

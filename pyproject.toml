@@ -24,6 +24,7 @@ dev = [
 
 [project.scripts]
 deformer-stems = "deformer_stems.cli:main"
+stemlab = "deformer_stems.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/deformer_stems"]
