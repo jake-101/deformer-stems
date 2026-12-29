@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# Build the Rust GPUI binary in release mode and package dist/DeFormer.app.
+# Build the Rust GPUI binary in release mode and package dist/StemLab.app.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_NAME="DeFormer"
-VERSION="0.1.0"
+APP_NAME="StemLab"
+VERSION="0.2.0"
 DIST_DIR="$ROOT/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-echo "[build-app] Building deformer-app (release)..."
+echo "[build-app] Building stemlab (release)..."
 cargo build --release --manifest-path "$ROOT/app/Cargo.toml"
 
 echo "[build-app] Packaging $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-cp "$ROOT/app/target/release/deformer-app" "$MACOS_DIR/deformer-app"
-chmod 755 "$MACOS_DIR/deformer-app"
+cp "$ROOT/app/target/release/stemlab" "$MACOS_DIR/stemlab"
+chmod 755 "$MACOS_DIR/stemlab"
 
 cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -29,17 +29,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>DeFormer Studio</string>
+	<string>StemLab</string>
 	<key>CFBundleExecutable</key>
-	<string>deformer-app</string>
+	<string>stemlab</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.deformer.stems.studio</string>
+	<string>com.jake101.stemlab</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>DeFormer Studio</string>
+	<string>StemLab</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -63,7 +63,7 @@ if [ ! -f "$ICON_SOURCE" ]; then
   exit 1
 fi
 
-ICON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/deformer-icon.XXXXXX")"
+ICON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/stemlab-icon.XXXXXX")"
 ICONSET="$ICON_TMP/AppIcon.iconset"
 mkdir -p "$ICONSET"
 cleanup() { rm -rf "$ICON_TMP"; }
@@ -114,8 +114,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deformer-stems"
-version = "0.1.0"
-description = "Standalone Apple MLX DeFormer 12-stem runtime for DeFormer Studio"
+version = "0.2.0"
+description = "Standalone Apple MLX Stem Fission + DeFormer runtime for StemLab"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "mlx>=0.22",

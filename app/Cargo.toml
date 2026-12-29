@@ -1,8 +1,8 @@
 [package]
-name = "deformer-app"
-version = "0.1.0"
+name = "stemlab"
+version = "0.2.0"
 edition = "2021"
-description = "Native macOS GPUI client for DeFormer 12-stem separation via Apple MLX"
+description = "Native macOS GPUI client for Stem Fission and DeFormer stem separation via Apple MLX"
 
 [dependencies]
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }

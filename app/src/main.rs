@@ -4,21 +4,22 @@ mod preferences;
 use backend::{
     augmented_path, compute_eta, default_output_dir, format_audio_extensions, format_clock,
     format_db_level, is_supported_audio, level_fraction, parse_progress_line,
-    resolve_backend_launch, signal_process_group, spawn_backend, spawn_download,
-    staged_fraction, stem_spec, stop_child, BackendEvent, BackendMsg, ModelPreset, OutputFormat,
-    OverlapPreset, RunningBackend, SeparateOptions, StemSpec, STEM_COUNT, STEM_SPECS,
+    resolve_backend_launch, signal_process_group, spawn_backend, spawn_download, staged_fraction,
+    stem_spec, stop_child, BackendEvent, BackendMsg, FissionQuality, ModelId, OutputFormat,
+    OverlapPreset, RunningBackend, SeparateOptions, StemSpec,
 };
 use gpui::{
-    div, prelude::*, px, relative, rgb, rgba, size, AnyElement, App, Application, Bounds,
-    ClickEvent, Context, Div, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, ParentElement,
-    PathPromptOptions, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, WindowBounds, WindowOptions,
+    div, img, point, prelude::*, px, relative, rgb, rgba, size, AnyElement, App, Application,
+    Bounds, ClickEvent, Context, Div, ExternalPaths, FocusHandle, FontWeight, Image, ImageFormat,
+    KeyDownEvent, ParentElement, PathPromptOptions, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowAppearance, WindowBounds,
+    WindowOptions,
 };
 use preferences::{
-    bundled_venv_path, clear_directory, current_home, dir_size_bytes, format_bytes,
-    is_model_cached_mlx, load_preferences, mlx_cache_dir, model_download_size_label,
-    save_preferences, should_show_first_run_setup, Preferences, APP_NAME, APP_VERSION,
-    DEFAULT_MLX_HF_REPO, SILENCE_DB_CHOICES,
+    bundled_venv_path, cached_model_count, clear_directory, current_home, dir_size_bytes,
+    format_bytes, is_model_cached_mlx, load_preferences, mlx_cache_dir, save_preferences,
+    should_show_first_run_setup, AppearancePref, Preferences, APP_NAME, APP_VERSION,
+    DEFAULT_FISSION_MLX_HF_REPO, DEFAULT_MLX_HF_REPO, SILENCE_DB_CHOICES,
 };
 use std::cell::RefCell;
 use std::fs;
@@ -26,41 +27,134 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-// ---------------------------------------------------------------------------
-// Studio dark theme
-// ---------------------------------------------------------------------------
+const APP_ICON_256: &[u8] = include_bytes!("../assets/AppIcon-256.png");
 
-const BG_ROOT: u32 = 0x0A0D11;
-const BG_PANEL: u32 = 0x11161D;
-const BG_WELL: u32 = 0x0D1117;
-const BG_BUTTON: u32 = 0x1B2330;
-const BG_BUTTON_HOVER: u32 = 0x253040;
-const BORDER: u32 = 0x212A36;
-const BORDER_STRONG: u32 = 0x313D4E;
-const TEXT_PRIMARY: u32 = 0xF1F5F9;
-const TEXT_SECONDARY: u32 = 0x9AA7B8;
-const TEXT_MUTED: u32 = 0x647184;
-const TEXT_FAINT: u32 = 0x445063;
-const ACCENT: u32 = 0xF7B955;
-const ACCENT_HOVER: u32 = 0xFFCB74;
-const ACCENT_ACTIVE: u32 = 0xDDA23F;
-const ACCENT_TEXT: u32 = 0x1A1305;
-const TEAL: u32 = 0x2DD4BF;
-const TEAL_BG: u32 = 0x11302D;
-const TEAL_BORDER: u32 = 0x1F5C55;
-const SUCCESS: u32 = 0x34D399;
-const DANGER: u32 = 0xFB7185;
-const DANGER_TEXT: u32 = 0xFECDD3;
-const DANGER_BG: u32 = 0x2A171E;
-const DANGER_BORDER: u32 = 0x5E2C3A;
-const SEG_ACTIVE: u32 = 0x273243;
-const SEG_ACTIVE_BORDER: u32 = 0x40516A;
-const SEG_HOVER: u32 = 0x1E2836;
+// ---------------------------------------------------------------------------
+// HIG palette (Apple macOS Light & Dark semantic colors)
+// ---------------------------------------------------------------------------
 
 const POLL_INTERVAL_MS: u64 = 50;
 const CANCEL_FORCE_KILL_AFTER: Duration = Duration::from_millis(2500);
+
+#[derive(Clone, Copy)]
+struct Theme {
+    sidebar_bg: u32,
+    canvas_bg: u32,
+    card_bg: u32,
+    card_border: u32,
+    inset_bg: u32,
+    button_bg: u32,
+    button_hover: u32,
+    button_border: u32,
+    control_bg: u32,
+    control_selected: u32,
+    hover_fill: u32,
+    text_primary: u32,
+    text_secondary: u32,
+    text_tertiary: u32,
+    accent: u32,
+    accent_hover: u32,
+    accent_active: u32,
+    accent_tint: u32,
+    accent_border: u32,
+    accent_text: u32,
+    success: u32,
+    danger: u32,
+    danger_tint: u32,
+    danger_border: u32,
+    divider: u32,
+    track_bg: u32,
+    switch_off: u32,
+    backdrop: u32,
+    sheet_bg: u32,
+    sheet_border: u32,
+    scrollbar_thumb: u32,
+}
+
+impl Theme {
+    fn light() -> Self {
+        Self {
+            sidebar_bg: 0xF3F3F5,
+            canvas_bg: 0xFFFFFF,
+            card_bg: 0xF5F5F7,
+            card_border: 0x00000014,
+            inset_bg: 0xFFFFFF,
+            button_bg: 0xFFFFFF,
+            button_hover: 0xF0F0F2,
+            button_border: 0x0000001A,
+            control_bg: 0xE9E9EE,
+            control_selected: 0xFFFFFF,
+            hover_fill: 0x0000000A,
+            text_primary: 0x1D1D1F,
+            text_secondary: 0x6E6E73,
+            text_tertiary: 0x8E8E93,
+            accent: 0x007AFF,
+            accent_hover: 0x0066D6,
+            accent_active: 0x0055B8,
+            accent_tint: 0x007AFF1F,
+            accent_border: 0x007AFF4D,
+            accent_text: 0xFFFFFF,
+            success: 0x28CD41,
+            danger: 0xFF3B30,
+            danger_tint: 0xFF3B301A,
+            danger_border: 0xFF3B3040,
+            divider: 0x00000014,
+            track_bg: 0xE5E5EA,
+            switch_off: 0xC7C7CC,
+            backdrop: 0x00000040,
+            sheet_bg: 0xFFFFFF,
+            sheet_border: 0x0000001F,
+            scrollbar_thumb: 0x0000004D,
+        }
+    }
+
+    fn dark() -> Self {
+        Self {
+            sidebar_bg: 0x232326,
+            canvas_bg: 0x1C1C1E,
+            card_bg: 0x262629,
+            card_border: 0xFFFFFF17,
+            inset_bg: 0x1E1E21,
+            button_bg: 0x333336,
+            button_hover: 0x3D3D41,
+            button_border: 0xFFFFFF17,
+            control_bg: 0x1B1B1E,
+            control_selected: 0x4A4A4E,
+            hover_fill: 0xFFFFFF0F,
+            text_primary: 0xF5F5F7,
+            text_secondary: 0x98989D,
+            text_tertiary: 0x636366,
+            accent: 0x0A84FF,
+            accent_hover: 0x409CFF,
+            accent_active: 0x0A6FDE,
+            accent_tint: 0x0A84FF2E,
+            accent_border: 0x0A84FF73,
+            accent_text: 0xFFFFFF,
+            success: 0x30D158,
+            danger: 0xFF453A,
+            danger_tint: 0xFF453A26,
+            danger_border: 0xFF453A55,
+            divider: 0xFFFFFF17,
+            track_bg: 0x3A3A3C,
+            switch_off: 0x4A4A4E,
+            backdrop: 0x00000073,
+            sheet_bg: 0x2C2C2E,
+            sheet_border: 0xFFFFFF1F,
+            scrollbar_thumb: 0xFFFFFF59,
+        }
+    }
+
+    fn for_dark(dark: bool) -> Self {
+        if dark {
+            Self::dark()
+        } else {
+            Self::light()
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Process registry (shared with the app-quit hook)
@@ -103,7 +197,6 @@ enum RunPhase {
 struct StemEntry {
     name: String,
     label: String,
-    color: u32,
     path: Option<PathBuf>,
     rms_db: Option<f64>,
     peak_db: Option<f64>,
@@ -121,13 +214,25 @@ struct DoneSummary {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Modal {
     None,
-    Preferences,
+    Settings,
     About,
     FirstRunSetup,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    ModelsCache,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepoField {
+    Fission,
+    Deformer,
+}
+
 #[derive(Clone, Debug)]
-struct FirstRunDownload {
+struct DownloadProgress {
     bytes_downloaded: u64,
     bytes_total: Option<u64>,
     percent: Option<f64>,
@@ -135,18 +240,52 @@ struct FirstRunDownload {
     file_count: usize,
     filename: Option<String>,
     message: String,
+    model_label: String,
+    repository: String,
 }
 
-struct DeFormerApp {
+impl DownloadProgress {
+    fn overall_fraction(&self) -> f32 {
+        if self.file_count > 0 {
+            let pct = self.percent.unwrap_or(0.0).clamp(0.0, 100.0);
+            ((self.file_index.saturating_sub(1) as f64 + pct / 100.0) / self.file_count as f64)
+                .clamp(0.0, 1.0) as f32
+        } else if let Some(total) = self.bytes_total.filter(|total| *total > 0) {
+            (self.bytes_downloaded as f64 / total as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    }
+
+    fn percent_label(&self) -> String {
+        format!("{}%", (self.overall_fraction() * 100.0).round() as u32)
+    }
+
+    fn bytes_label(&self) -> String {
+        match self.bytes_total {
+            Some(total) if total > 0 => format!(
+                "{} / {}",
+                format_bytes(self.bytes_downloaded),
+                format_bytes(total)
+            ),
+            _ => format!("{} downloaded", format_bytes(self.bytes_downloaded)),
+        }
+    }
+}
+
+struct StemLabApp {
     input_path: Option<PathBuf>,
     custom_out_dir: Option<PathBuf>,
-    model: ModelPreset,
+    model: ModelId,
+    quality: FissionQuality,
     overlap: OverlapPreset,
     format: OutputFormat,
     skip_silent: bool,
+    save_ir: bool,
     silence_db: f64,
+    fission_hf_repo: String,
     mlx_hf_repo: String,
-    selected: [bool; STEM_COUNT],
+    selected_stems: [Vec<String>; 5],
 
     modal: Modal,
     prefs: Preferences,
@@ -154,14 +293,18 @@ struct DeFormerApp {
     prefs_error: Option<String>,
     cache_path: Option<PathBuf>,
     cache_bytes: u64,
-    editing_hf_repo: bool,
+    cached_models: [bool; 5],
+    editing_repo: Option<RepoField>,
+    settings_tab: SettingsTab,
+    os_appearance: WindowAppearance,
     focus_handle: FocusHandle,
+    app_icon: Arc<Image>,
     project_env: Option<PathBuf>,
 
     download_active: bool,
-    download_state: Option<FirstRunDownload>,
+    download_state: Option<DownloadProgress>,
     download_error: Option<String>,
-    pending_download_model: Option<ModelPreset>,
+    pending_download_model: Option<ModelId>,
 
     phase: RunPhase,
     stage: String,
@@ -184,12 +327,33 @@ struct DeFormerApp {
     path_env: String,
     processes: Rc<RefCell<Processes>>,
     scroll_handle: ScrollHandle,
+    settings_scroll: ScrollHandle,
+    last_main_scroll: (f32, f32),
+    last_settings_scroll: (f32, f32),
 
     _poll_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
-impl DeFormerApp {
+fn all_stems_for(model: ModelId) -> Vec<String> {
+    model
+        .available_stems()
+        .iter()
+        .map(|spec| spec.cli_name.to_string())
+        .collect()
+}
+
+fn cached_flags(cache_dir: Option<&Path>) -> [bool; 5] {
+    let mut flags = [false; 5];
+    if let Some(dir) = cache_dir {
+        for model in ModelId::ALL {
+            flags[model.index()] = is_model_cached_mlx(dir, model.cli_value());
+        }
+    }
+    flags
+}
+
+impl StemLabApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let home = current_home();
         let exe = std::env::current_exe().unwrap_or_default();
@@ -214,10 +378,8 @@ impl DeFormerApp {
         };
         let prefs = load_preferences();
         let cache_path = mlx_cache_dir();
-        let cache_bytes = cache_path
-            .as_deref()
-            .map(dir_size_bytes)
-            .unwrap_or(0);
+        let cache_bytes = cache_path.as_deref().map(dir_size_bytes).unwrap_or(0);
+        let cached_models = cached_flags(cache_path.as_deref());
         let first_run_modal = if should_show_first_run_setup(&prefs, cache_path.as_deref()) {
             Modal::FirstRunSetup
         } else {
@@ -227,9 +389,13 @@ impl DeFormerApp {
         if first_run_modal != Modal::None {
             window.focus(&focus_handle);
         }
+        let os_appearance = window.appearance();
+        let app_icon = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            APP_ICON_256.to_vec(),
+        ));
 
         let processes = Rc::new(RefCell::new(Processes::default()));
-
         let quit_registry = processes.clone();
         let quit_sub = cx.on_app_quit(move |_, _| {
             let registry = quit_registry.clone();
@@ -238,8 +404,21 @@ impl DeFormerApp {
             }
         });
 
+        let this_for_appearance = cx.entity().downgrade();
+        let appearance_sub = window.observe_window_appearance(move |window, cx| {
+            let next = window.appearance();
+            let _ = this_for_appearance.update(cx, |app, cx| {
+                if app.os_appearance != next {
+                    app.os_appearance = next;
+                    cx.notify();
+                }
+            });
+        });
+
         let poll_task = cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(POLL_INTERVAL_MS)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(POLL_INTERVAL_MS))
+                .await;
             let result = this.update(cx, |this, cx| {
                 let changed = this.tick();
                 if changed || this.needs_animation() {
@@ -251,23 +430,38 @@ impl DeFormerApp {
             }
         });
 
+        let selected_stems = [
+            all_stems_for(ModelId::FissionSmall),
+            all_stems_for(ModelId::FissionLarge),
+            all_stems_for(ModelId::FissionDereverb),
+            all_stems_for(ModelId::DeformerS),
+            all_stems_for(ModelId::DeformerM),
+        ];
+
         Self {
             input_path: None,
             custom_out_dir: None,
-            model: prefs.model_preset(),
+            model: prefs.model_id(),
+            quality: prefs.quality_preset(),
             overlap: prefs.overlap_preset(),
             format: prefs.format_preset(),
             skip_silent: prefs.auto_skip_silent,
+            save_ir: false,
             silence_db: prefs.silence_db,
+            fission_hf_repo: prefs.fission_hf_repo.clone(),
             mlx_hf_repo: prefs.mlx_hf_repo.clone(),
-            selected: [true; STEM_COUNT],
+            selected_stems,
             modal: first_run_modal,
             draft: prefs.clone(),
             prefs_error: None,
             cache_path,
             cache_bytes,
-            editing_hf_repo: false,
+            cached_models,
+            editing_repo: None,
+            settings_tab: SettingsTab::General,
+            os_appearance,
             focus_handle,
+            app_icon,
             project_env,
             download_active: false,
             download_state: None,
@@ -276,7 +470,7 @@ impl DeFormerApp {
             prefs,
             phase: RunPhase::Idle,
             stage: "ready".into(),
-            stage_message: "Choose a track to begin.".into(),
+            stage_message: "Choose an audio file to begin.".into(),
             window: 0,
             total_windows: 0,
             progress_elapsed_s: 0.0,
@@ -294,8 +488,11 @@ impl DeFormerApp {
             path_env,
             processes,
             scroll_handle: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            last_main_scroll: (0.0, 0.0),
+            last_settings_scroll: (0.0, 0.0),
             _poll_task: poll_task,
-            _subscriptions: vec![quit_sub],
+            _subscriptions: vec![quit_sub, appearance_sub],
         }
     }
 
@@ -303,15 +500,41 @@ impl DeFormerApp {
         matches!(self.phase, RunPhase::Running | RunPhase::Cancelling)
     }
 
+    fn is_locked(&self) -> bool {
+        self.is_busy() || self.download_active
+    }
+
     fn needs_animation(&self) -> bool {
         self.is_busy() || self.download_active || self.processes.borrow().afplay.is_some()
     }
 
-    fn is_model_cached(&self, model: ModelPreset) -> bool {
-        let Some(dir) = mlx_cache_dir() else {
-            return false;
-        };
-        is_model_cached_mlx(&dir, model.cli_value())
+    fn effective_appearance(&self) -> AppearancePref {
+        if self.modal == Modal::Settings {
+            self.draft.appearance_pref()
+        } else {
+            self.prefs.appearance_pref()
+        }
+    }
+
+    fn is_dark(&self) -> bool {
+        match self.effective_appearance() {
+            AppearancePref::Light => false,
+            AppearancePref::Dark => true,
+            AppearancePref::System => matches!(
+                self.os_appearance,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        }
+    }
+
+    fn is_model_cached(&self, model: ModelId) -> bool {
+        self.cached_models[model.index()]
+    }
+
+    fn refresh_cache_info(&mut self) {
+        self.cache_path = mlx_cache_dir();
+        self.cache_bytes = self.cache_path.as_deref().map(dir_size_bytes).unwrap_or(0);
+        self.cached_models = cached_flags(self.cache_path.as_deref());
     }
 
     fn effective_out_dir(&self) -> Option<PathBuf> {
@@ -325,13 +548,60 @@ impl DeFormerApp {
         Some(default_output_dir(input))
     }
 
-    fn selected_stems(&self) -> Vec<String> {
-        STEM_SPECS
+    fn is_stem_selected(&self, model: ModelId, cli_name: &str) -> bool {
+        self.selected_stems[model.index()]
             .iter()
-            .enumerate()
-            .filter(|(i, _)| self.selected[*i])
-            .map(|(_, s)| s.cli_name.to_string())
+            .any(|name| name == cli_name)
+    }
+
+    fn selected_stems_for(&self, model: ModelId) -> Vec<String> {
+        let selected = &self.selected_stems[model.index()];
+        model
+            .available_stems()
+            .iter()
+            .filter(|spec| selected.iter().any(|name| name == spec.cli_name))
+            .map(|spec| spec.cli_name.to_string())
             .collect()
+    }
+
+    fn toggle_stem(&mut self, model: ModelId, cli_name: &str) {
+        let list = &mut self.selected_stems[model.index()];
+        if let Some(pos) = list.iter().position(|name| name == cli_name) {
+            list.remove(pos);
+        } else {
+            list.push(cli_name.to_string());
+        }
+    }
+
+    fn select_all_stems(&mut self, model: ModelId) {
+        self.selected_stems[model.index()] = all_stems_for(model);
+    }
+
+    fn select_core_stems(&mut self, model: ModelId) {
+        self.selected_stems[model.index()] = model
+            .available_stems()
+            .iter()
+            .filter(|spec| spec.core)
+            .map(|spec| spec.cli_name.to_string())
+            .collect();
+    }
+
+    fn select_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        if self.is_locked() || self.model == model {
+            return;
+        }
+        self.stop_playback();
+        self.model = model;
+        self.quality = model.default_quality();
+        self.pending_download_model = None;
+        self.error_message = None;
+        self.backend_error = None;
+        self.results.clear();
+        self.done_summary = None;
+        self.phase = RunPhase::Idle;
+        self.stage = "ready".into();
+        self.stage_message = "Choose an audio file to begin.".into();
+        cx.notify();
     }
 
     // -- Event polling ----------------------------------------------------
@@ -422,7 +692,27 @@ impl DeFormerApp {
             changed = true;
         }
 
+        if Self::scroll_metrics_changed(&self.scroll_handle, &mut self.last_main_scroll) {
+            changed = true;
+        }
+        if self.modal == Modal::Settings
+            && Self::scroll_metrics_changed(&self.settings_scroll, &mut self.last_settings_scroll)
+        {
+            changed = true;
+        }
+
         changed
+    }
+
+    fn scroll_metrics_changed(handle: &ScrollHandle, last: &mut (f32, f32)) -> bool {
+        let y: f32 = handle.offset().y.into();
+        let max: f32 = handle.max_offset().height.into();
+        if (y - last.0).abs() > 0.05 || (max - last.1).abs() > 0.05 {
+            *last = (y, max);
+            true
+        } else {
+            false
+        }
     }
 
     fn apply_event(&mut self, event: BackendEvent) -> bool {
@@ -449,12 +739,13 @@ impl DeFormerApp {
                         state.file_index = file_index;
                         state.file_count = file_count;
                         state.filename = Some(filename.clone());
+                        let label = ModelId::from_cli_value(&model)
+                            .map(|m| m.download_label().to_string())
+                            .unwrap_or_else(|| model.clone());
+                        state.model_label = label.clone();
                         state.message = match percent {
-                            Some(pct) => format!(
-                                "Downloading DeFormer-{} · {filename} — {pct:.0}%",
-                                model.to_uppercase()
-                            ),
-                            None => format!("Downloading DeFormer-{} · {filename}...", model.to_uppercase()),
+                            Some(pct) => format!("Downloading {label} · {filename} — {pct:.0}%"),
+                            None => format!("Downloading {label} · {filename}…"),
                         };
                     }
                 }
@@ -489,14 +780,17 @@ impl DeFormerApp {
                 peak_db,
                 skipped,
             } => {
-                let (label, color) = match stem_spec(&name) {
-                    Some(spec) => (spec.label.to_string(), spec.color),
-                    None => (name.clone(), TEXT_SECONDARY),
+                let label = if name == "ir" {
+                    "IR".to_string()
+                } else {
+                    match stem_spec(&name) {
+                        Some(spec) => spec.label.to_string(),
+                        None => name.clone(),
+                    }
                 };
                 self.results.push(StemEntry {
                     name,
                     label,
-                    color,
                     path: path.map(PathBuf::from),
                     rms_db,
                     peak_db,
@@ -593,7 +887,9 @@ impl DeFormerApp {
         if success && self.download_error.is_none() {
             self.prefs.download_opt_in = true;
             let save_err = save_preferences(&self.prefs).err();
-            self.modal = Modal::None;
+            if self.modal == Modal::FirstRunSetup {
+                self.modal = Modal::None;
+            }
             self.download_state = None;
             self.download_error = None;
             self.backend_error = None;
@@ -601,7 +897,7 @@ impl DeFormerApp {
             self.error_message = None;
             self.refresh_cache_info();
             self.stage = "ready".into();
-            self.stage_message = "Model weights ready — drop a track to begin.".into();
+            self.stage_message = "Model weights ready — drop an audio file to begin.".into();
             if let Some(err) = save_err {
                 self.error_message = Some(format!(
                     "Weights downloaded, but preferences could not be saved: {err}"
@@ -612,9 +908,12 @@ impl DeFormerApp {
                 .download_error
                 .clone()
                 .unwrap_or_else(|| self.failure_message(code));
-            self.download_error = Some(message);
+            self.download_error = Some(message.clone());
             self.download_state = None;
             self.backend_error = None;
+            if self.modal != Modal::FirstRunSetup {
+                self.error_message = Some(message);
+            }
         }
     }
 
@@ -649,7 +948,7 @@ impl DeFormerApp {
         self.stderr_tail.clear();
         self.phase = RunPhase::Idle;
         self.stage = "ready".into();
-        self.stage_message = "Ready — press Separate to run MLX on-device.".into();
+        self.stage_message = "Ready — press Separate to run Apple MLX on-device.".into();
         self.window = 0;
         self.total_windows = 0;
         self.progress_elapsed_s = 0.0;
@@ -660,13 +959,10 @@ impl DeFormerApp {
     }
 
     fn handle_drop(&mut self, paths: &ExternalPaths) {
-        if self.is_busy() {
+        if self.is_busy() || self.download_active {
             return;
         }
         let dropped: Vec<PathBuf> = paths.paths().to_vec();
-        if dropped.is_empty() {
-            return;
-        }
         for path in dropped {
             if path.is_dir() {
                 continue;
@@ -677,14 +973,14 @@ impl DeFormerApp {
     }
 
     fn choose_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_locked() {
             return;
         }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(SharedString::from("Choose Audio Track")),
+            prompt: Some(SharedString::from("Choose Audio File")),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -700,7 +996,7 @@ impl DeFormerApp {
     }
 
     fn choose_output_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_locked() {
             return;
         }
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -713,7 +1009,7 @@ impl DeFormerApp {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(dir) = paths.into_iter().next() {
                     let _ = this.update(cx, |this, cx| {
-                        if !this.is_busy() {
+                        if !this.is_locked() {
                             this.custom_out_dir = Some(dir);
                             this.error_message = None;
                             cx.notify();
@@ -726,7 +1022,7 @@ impl DeFormerApp {
     }
 
     fn reset_output_dir(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_locked() {
             return;
         }
         self.custom_out_dir = None;
@@ -750,7 +1046,7 @@ impl DeFormerApp {
     }
 
     fn start_run_impl(&mut self, cx: &mut Context<Self>, allow_download: bool) {
-        if self.is_busy() {
+        if self.is_locked() {
             return;
         }
         let Some(input) = self.input_path.clone() else {
@@ -758,7 +1054,7 @@ impl DeFormerApp {
             cx.notify();
             return;
         };
-        let stems = self.selected_stems();
+        let stems = self.selected_stems_for(self.model);
         if stems.is_empty() {
             self.error_message = Some("Select at least one stem to separate.".into());
             cx.notify();
@@ -800,7 +1096,7 @@ impl DeFormerApp {
             .unwrap_or(false);
         if first_run_setup {
             self.stage = "preparing".into();
-            self.stage_message = "Preparing Apple MLX runtime (first run only)...".into();
+            self.stage_message = "Preparing Apple MLX runtime (first run only)…".into();
         }
 
         let Some(root) = self.root_path.clone() else {
@@ -829,11 +1125,14 @@ impl DeFormerApp {
             input,
             out_dir,
             model: self.model,
+            quality: self.quality,
             overlap: self.overlap,
             format: self.format,
             stems,
+            save_ir: self.save_ir,
             skip_silent: self.skip_silent,
             silence_db: self.silence_db,
+            fission_hf_repo: Some(self.fission_hf_repo.clone()),
             mlx_hf_repo: Some(self.mlx_hf_repo.clone()),
         };
 
@@ -979,28 +1278,30 @@ impl DeFormerApp {
         }
     }
 
-    // -- Preferences / About modal ---------------------------------------
-
-    fn refresh_cache_info(&mut self) {
-        self.cache_path = mlx_cache_dir();
-        self.cache_bytes = self
-            .cache_path
-            .as_deref()
-            .map(dir_size_bytes)
-            .unwrap_or(0);
-    }
+    // -- Sheets / downloads ----------------------------------------------
 
     fn skip_first_run(&mut self, cx: &mut Context<Self>) {
+        if self.download_active {
+            return;
+        }
         self.modal = Modal::None;
         self.download_error = None;
         self.stage = "ready".into();
         self.stage_message =
-            "Ready — choose a track when you are set. No model weights were downloaded.".into();
+            "Ready — choose an audio file when you are set. No model weights were downloaded."
+                .into();
         cx.notify();
     }
 
+    fn start_model_download(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
+        self.start_first_run_download(vec![model.cli_value().to_string()], cx);
+    }
+
     fn start_first_run_download(&mut self, models: Vec<String>, cx: &mut Context<Self>) {
-        if self.is_busy() || self.download_active {
+        if self.is_locked() {
             return;
         }
         let Some(root) = self.root_path.clone() else {
@@ -1019,25 +1320,40 @@ impl DeFormerApp {
         };
         let labels = models
             .iter()
-            .map(|model| format!("DeFormer-{}", model.to_uppercase()))
+            .map(|model| {
+                ModelId::from_cli_value(model)
+                    .map(|m| m.download_label().to_string())
+                    .unwrap_or_else(|| model.clone())
+            })
             .collect::<Vec<_>>()
             .join(" + ");
+        let parsed: Vec<ModelId> = models
+            .iter()
+            .filter_map(|model| ModelId::from_cli_value(model))
+            .collect();
+        let has_fission = parsed.iter().any(|m| m.is_fission());
+        let has_deformer = parsed.iter().any(|m| m.is_deformer());
+        let repository = match (has_fission, has_deformer) {
+            (true, true) => format!("{} + {}", self.fission_hf_repo, self.mlx_hf_repo),
+            (true, false) => self.fission_hf_repo.clone(),
+            (false, true) => self.mlx_hf_repo.clone(),
+            _ => self.fission_hf_repo.clone(),
+        };
         self.download_error = None;
         self.backend_error = None;
         self.stderr_tail.clear();
         self.done_summary = None;
         self.error_message = None;
-        self.download_state = Some(FirstRunDownload {
+        self.download_state = Some(DownloadProgress {
             bytes_downloaded: 0,
             bytes_total: None,
             percent: None,
             file_index: 0,
             file_count: 0,
             filename: None,
-            message: format!(
-                "Preparing to download {labels} from {}...",
-                self.mlx_hf_repo
-            ),
+            message: format!("Preparing to download {labels} from {repository}…"),
+            model_label: labels.clone(),
+            repository,
         });
         self.download_active = true;
         match spawn_download(
@@ -1046,6 +1362,7 @@ impl DeFormerApp {
             &root,
             &self.path_env,
             self.project_env.as_deref(),
+            Some(&self.fission_hf_repo),
             Some(&self.mlx_hf_repo),
         ) {
             Ok(RunningBackend { pid, rx }) => {
@@ -1055,21 +1372,27 @@ impl DeFormerApp {
             Err(message) => {
                 self.download_active = false;
                 self.download_state = None;
-                self.download_error = Some(message);
+                self.download_error = Some(message.clone());
+                if self.modal != Modal::FirstRunSetup {
+                    self.error_message = Some(message);
+                }
             }
         }
         cx.notify();
     }
 
     fn open_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() || self.download_active {
+        if self.is_locked() {
             return;
         }
         self.draft = self.prefs.clone();
         self.prefs_error = None;
-        self.editing_hf_repo = false;
+        self.editing_repo = None;
+        self.settings_tab = SettingsTab::General;
+        self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        self.last_settings_scroll = (0.0, 0.0);
         self.refresh_cache_info();
-        self.modal = Modal::Preferences;
+        self.modal = Modal::Settings;
         window.focus(&self.focus_handle);
         cx.notify();
     }
@@ -1078,7 +1401,7 @@ impl DeFormerApp {
         if self.download_active {
             return;
         }
-        self.editing_hf_repo = false;
+        self.editing_repo = None;
         self.modal = Modal::About;
         window.focus(&self.focus_handle);
         cx.notify();
@@ -1086,7 +1409,7 @@ impl DeFormerApp {
 
     fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.modal = Modal::None;
-        self.editing_hf_repo = false;
+        self.editing_repo = None;
         self.prefs_error = None;
         cx.notify();
     }
@@ -1097,6 +1420,11 @@ impl DeFormerApp {
         }
         let key = event.keystroke.key.as_str();
         if key == "escape" {
+            if self.editing_repo.is_some() {
+                self.editing_repo = None;
+                cx.notify();
+                return;
+            }
             if self.modal == Modal::FirstRunSetup {
                 if !self.download_active {
                     self.modal = Modal::None;
@@ -1106,22 +1434,26 @@ impl DeFormerApp {
                 return;
             }
             self.modal = Modal::None;
-            self.editing_hf_repo = false;
             self.prefs_error = None;
             cx.notify();
             return;
         }
-        if self.modal != Modal::Preferences || !self.editing_hf_repo {
+        if self.modal != Modal::Settings || self.editing_repo.is_none() {
             return;
         }
         match key {
             "backspace" => {
-                self.draft.mlx_hf_repo.pop();
+                let field = match self.editing_repo {
+                    Some(RepoField::Fission) => &mut self.draft.fission_hf_repo,
+                    Some(RepoField::Deformer) => &mut self.draft.mlx_hf_repo,
+                    None => return,
+                };
+                field.pop();
                 cx.notify();
                 return;
             }
             "enter" | "return" | "tab" => {
-                self.editing_hf_repo = false;
+                self.editing_repo = None;
                 cx.notify();
                 return;
             }
@@ -1134,12 +1466,16 @@ impl DeFormerApp {
             return;
         }
         if let Some(ch) = event.keystroke.key_char.as_deref() {
-            if !ch.is_empty()
-                && ch.chars().all(|c| !c.is_control())
-                && self.draft.mlx_hf_repo.len() < 160
-            {
-                self.draft.mlx_hf_repo.push_str(ch);
-                cx.notify();
+            if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                let field = match self.editing_repo {
+                    Some(RepoField::Fission) => &mut self.draft.fission_hf_repo,
+                    Some(RepoField::Deformer) => &mut self.draft.mlx_hf_repo,
+                    None => return,
+                };
+                if field.len() < 160 {
+                    field.push_str(ch);
+                    cx.notify();
+                }
             }
         }
     }
@@ -1173,8 +1509,7 @@ impl DeFormerApp {
         };
         if !path.exists() {
             if let Err(err) = fs::create_dir_all(&path) {
-                self.prefs_error =
-                    Some(format!("Could not create {}: {err}", path.display()));
+                self.prefs_error = Some(format!("Could not create {}: {err}", path.display()));
                 cx.notify();
                 return;
             }
@@ -1184,7 +1519,7 @@ impl DeFormerApp {
     }
 
     fn clear_model_cache(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_locked() {
             return;
         }
         let Some(path) = self.cache_path.clone() else {
@@ -1201,11 +1536,13 @@ impl DeFormerApp {
     }
 
     fn apply_preferences(&mut self) {
-        self.model = self.prefs.model_preset();
+        self.model = self.prefs.model_id();
+        self.quality = self.prefs.quality_preset();
         self.overlap = self.prefs.overlap_preset();
         self.format = self.prefs.format_preset();
         self.skip_silent = self.prefs.auto_skip_silent;
         self.silence_db = self.prefs.silence_db;
+        self.fission_hf_repo = self.prefs.fission_hf_repo.clone();
         self.mlx_hf_repo = self.prefs.mlx_hf_repo.clone();
         self.custom_out_dir = None;
     }
@@ -1218,7 +1555,7 @@ impl DeFormerApp {
                 self.apply_preferences();
                 self.draft = self.prefs.clone();
                 self.modal = Modal::None;
-                self.editing_hf_repo = false;
+                self.editing_repo = None;
                 self.prefs_error = None;
                 self.error_message = None;
             }
@@ -1230,7 +1567,7 @@ impl DeFormerApp {
     }
 }
 
-impl gpui::Focusable for DeFormerApp {
+impl gpui::Focusable for StemLabApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
@@ -1240,26 +1577,397 @@ impl gpui::Focusable for DeFormerApp {
 // Small UI helpers
 // ---------------------------------------------------------------------------
 
-fn card() -> Div {
+fn txt(
+    content: impl Into<SharedString>,
+    size_px: f32,
+    weight: FontWeight,
+    color: u32,
+) -> Div {
+    let content: SharedString = content.into();
+    div()
+        .text_size(px(size_px))
+        .font_weight(weight)
+        .text_color(rgb(color))
+        .child(content)
+}
+
+fn mono_txt(
+    content: impl Into<SharedString>,
+    size_px: f32,
+    weight: FontWeight,
+    color: u32,
+) -> Div {
+    let content: SharedString = content.into();
+    div()
+        .font_family("Menlo")
+        .text_size(px(size_px))
+        .font_weight(weight)
+        .text_color(rgb(color))
+        .child(content)
+}
+
+fn hairline(th: &Theme) -> Div {
+    div().w_full().h(px(1.)).bg(rgba(th.divider))
+}
+
+fn grouped_card(th: &Theme) -> Div {
     div()
         .w_full()
         .flex()
         .flex_col()
-        .bg(rgb(BG_PANEL))
+        .bg(rgb(th.card_bg))
         .border_1()
-        .border_color(rgb(BORDER))
-        .rounded(px(14.))
+        .border_color(rgba(th.card_border))
+        .rounded(px(10.))
+        .overflow_hidden()
 }
 
-fn divider() -> Div {
-    div().w_full().h(px(1.)).bg(rgb(BORDER))
-}
-
-fn preferences_file_path() -> PathBuf {
-    match current_home() {
-        Some(home) => preferences::preferences_path(&home),
-        None => PathBuf::from("preferences.json"),
+fn scroll_thumb_metrics(handle: &ScrollHandle) -> Option<(f32, f32, f32)> {
+    let viewport: f32 = handle.bounds().size.height.into();
+    let max_scroll: f32 = handle.max_offset().height.into();
+    if viewport <= 1.0 || max_scroll <= 0.5 {
+        return None;
     }
+    let offset_y: f32 = handle.offset().y.into();
+    let offset = (-offset_y).clamp(0.0, max_scroll);
+    let content = viewport + max_scroll;
+    let track_h = (viewport - 8.0).max(0.0);
+    if track_h <= 1.0 {
+        return None;
+    }
+    let min_thumb = 36.0_f32.min(track_h);
+    let thumb_h = (track_h * (viewport / content)).clamp(min_thumb, track_h);
+    let max_top = (track_h - thumb_h).max(0.0);
+    let top = 4.0 + (offset / max_scroll) * max_top;
+    Some((top, thumb_h, viewport))
+}
+
+fn render_scrollbar(handle: &ScrollHandle, th: &Theme) -> Option<AnyElement> {
+    let (top, thumb_h, viewport) = scroll_thumb_metrics(handle)?;
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .right(px(1.))
+            .w(px(8.))
+            .h(px(viewport))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(top))
+                    .right(px(1.))
+                    .w(px(5.))
+                    .h(px(thumb_h))
+                    .rounded_full()
+                    .bg(rgba(th.scrollbar_thumb)),
+            )
+            .into_any_element(),
+    )
+}
+
+fn segment_track(th: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(8.))
+        .bg(rgb(th.control_bg))
+}
+
+fn segment_button(
+    id: (&'static str, usize),
+    label: impl Into<SharedString>,
+    active: bool,
+    enabled: bool,
+    th: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    let base = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(px(24.))
+        .px(px(12.))
+        .rounded(px(6.))
+        .text_size(px(12.))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(rgb(if active {
+            th.text_primary
+        } else if enabled {
+            th.text_secondary
+        } else {
+            th.text_tertiary
+        }))
+        .child(label);
+    if active {
+        base.bg(rgb(th.control_selected))
+    } else if enabled {
+        base.cursor_pointer()
+            .hover(|s| s.bg(rgb(th.button_hover)))
+            .on_click(on_click)
+    } else {
+        base
+    }
+}
+
+fn secondary_button(
+    id: (&'static str, usize),
+    label: impl Into<SharedString>,
+    enabled: bool,
+    th: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    let base = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .h(px(28.))
+        .px(px(12.))
+        .rounded(px(7.))
+        .bg(rgb(th.button_bg))
+        .border_1()
+        .border_color(rgba(th.button_border))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if enabled {
+            th.text_primary
+        } else {
+            th.text_tertiary
+        }))
+        .child(label);
+    if enabled {
+        base.cursor_pointer()
+            .hover(|s| s.bg(rgb(th.button_hover)))
+            .on_click(on_click)
+    } else {
+        base
+    }
+}
+
+fn destructive_button(
+    id: (&'static str, usize),
+    label: impl Into<SharedString>,
+    enabled: bool,
+    th: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    let base = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(px(30.))
+        .px(px(14.))
+        .rounded(px(7.))
+        .bg(rgb(th.button_bg))
+        .border_1()
+        .border_color(rgba(th.danger_border))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if enabled { th.danger } else { th.text_tertiary }))
+        .child(label);
+    if enabled {
+        base.cursor_pointer()
+            .hover(|s| s.bg(rgba(th.danger_tint)))
+            .on_click(on_click)
+    } else {
+        base
+    }
+}
+
+fn primary_button(
+    id: (&'static str, usize),
+    label: impl Into<SharedString>,
+    enabled: bool,
+    th: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    let base = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(px(30.))
+        .px(px(18.))
+        .rounded(px(7.))
+        .bg(rgb(if enabled { th.accent } else { th.control_bg }))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(if enabled {
+            th.accent_text
+        } else {
+            th.text_tertiary
+        }))
+        .child(label);
+    if enabled {
+        base.cursor_pointer()
+            .hover(|s| s.bg(rgb(th.accent_hover)))
+            .active(|s| s.bg(rgb(th.accent_active)))
+            .on_click(on_click)
+    } else {
+        base
+    }
+}
+
+fn toggle_switch(
+    id: (&'static str, usize),
+    on: bool,
+    enabled: bool,
+    th: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let base = div()
+        .id(id)
+        .w(px(36.))
+        .h(px(20.))
+        .p(px(2.))
+        .rounded_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .when(on, |el| el.bg(rgb(th.accent)).justify_end())
+        .when(!on, |el| el.bg(rgb(th.switch_off)).justify_start())
+        .child(div().size(px(16.)).rounded_full().bg(rgb(0xFFFFFF)));
+    if enabled {
+        base.cursor_pointer().on_click(on_click)
+    } else {
+        base
+    }
+}
+
+fn stem_pill(
+    id: (&'static str, usize),
+    label: &'static str,
+    active: bool,
+    enabled: bool,
+    th: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let base = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(px(26.))
+        .px(px(11.))
+        .rounded_full()
+        .border_1()
+        .when(active, |el| {
+            el.bg(rgba(th.accent_tint))
+                .border_color(rgba(th.accent_border))
+        })
+        .when(!active, |el| {
+            el.bg(rgb(th.button_bg))
+                .border_color(rgba(th.card_border))
+        })
+        .text_size(px(12.))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(rgb(if active {
+            th.text_primary
+        } else {
+            th.text_secondary
+        }))
+        .child(label);
+    if enabled {
+        base.cursor_pointer()
+            .hover(|s| s.border_color(rgba(th.accent_border)))
+            .on_click(on_click)
+    } else {
+        base
+    }
+}
+
+fn form_row(
+    label: &'static str,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    th: &Theme,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(20.))
+        .px(px(16.))
+        .py(px(11.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w(px(150.))
+                .child(txt(label, 13., FontWeight::MEDIUM, th.text_primary))
+                .when_some(hint, |el, hint| {
+                    el.child(txt(hint, 11., FontWeight::NORMAL, th.text_secondary))
+                }),
+        )
+        .child(control)
+}
+
+fn form_block(
+    label: &'static str,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    th: &Theme,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(9.))
+        .px(px(16.))
+        .py(px(11.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(txt(label, 13., FontWeight::MEDIUM, th.text_primary))
+                .when_some(hint, |el, hint| {
+                    el.child(txt(hint, 11., FontWeight::NORMAL, th.text_secondary))
+                }),
+        )
+        .child(control)
+}
+
+fn waveform_mark(width: f32, height: f32, color: u32) -> Div {
+    let bars = [0.34_f32, 0.80, 0.54, 1.0, 0.62, 0.86, 0.38];
+    let bar_w = (width / (bars.len() as f32 * 1.85)).clamp(2.0, 3.0);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px((bar_w * 0.75).max(1.5)))
+        .children(bars.into_iter().map(move |frac| {
+            div()
+                .w(px(bar_w))
+                .h(px(height * frac))
+                .rounded(px(bar_w))
+                .bg(rgb(color))
+        }))
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -1288,229 +1996,20 @@ fn pretty_path(path: &Path) -> String {
     path.display().to_string()
 }
 
-fn logo_mark(size_px: f32) -> Div {
-    let bars = [0.36_f32, 0.74, 0.52, 0.92, 0.44];
-    div()
-        .size(px(size_px))
-        .rounded(px(size_px * 0.28))
-        .bg(rgb(ACCENT))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(2.))
-        .children(bars.into_iter().map(move |frac| {
-            div()
-                .w(px(2.5))
-                .h(px(size_px * frac * 0.52))
-                .rounded(px(2.))
-                .bg(rgb(ACCENT_TEXT))
-        }))
-}
-
-fn waveform_icon(width: f32, height: f32, color: u32) -> Div {
-    let bars = [0.32_f32, 0.82, 0.52, 1.0, 0.62, 0.88, 0.38];
-    let bar_w = (width / (bars.len() as f32 * 1.75)).clamp(2.0, 3.0);
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px((bar_w * 0.7).max(1.5)))
-        .children(bars.into_iter().map(move |frac| {
-            div()
-                .w(px(bar_w))
-                .h(px(height * frac))
-                .rounded(px(bar_w))
-                .bg(rgb(color))
-        }))
-}
-
-fn segment_button(
-    id: (&'static str, usize),
-    active: bool,
-    title: impl Into<SharedString>,
-    subtitle: Option<&'static str>,
-    width: Option<f32>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let title: SharedString = title.into();
-    div()
-        .id(id)
-        .flex()
-        .flex_col()
-        .items_start()
-        .justify_center()
-        .gap(px(1.))
-        .when_some(width, |el, w| el.w(px(w)).px(px(10.)))
-        .when(width.is_none(), |el| el.px(px(14.)))
-        .py(px(6.))
-        .rounded(px(8.))
-        .border_1()
-        .when(active, |el| {
-            el.bg(rgb(SEG_ACTIVE)).border_color(rgb(SEG_ACTIVE_BORDER))
-        })
-        .when(!active, |el| el.bg(rgb(BG_WELL)).border_color(rgb(BG_WELL)))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(SEG_HOVER)).border_color(rgb(BORDER_STRONG)))
-        .on_click(on_click)
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }))
-                .child(title),
-        )
-        .when_some(subtitle, |el, sub| {
-            el.child(
-                div()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if active { ACCENT } else { TEXT_MUTED }))
-                    .child(sub),
-            )
-        })
-}
-
-fn toggle_switch(
-    id: (&'static str, usize),
-    on: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .w(px(38.))
-        .h(px(22.))
-        .px(px(3.))
-        .rounded_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .when(on, |el| el.bg(rgb(ACCENT)).justify_end())
-        .when(!on, |el| el.bg(rgb(0x2A3444)).justify_start())
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(
-            div()
-                .size(px(16.))
-                .rounded_full()
-                .bg(rgb(if on { ACCENT_TEXT } else { 0xB6C2D2 })),
-        )
-}
-
-fn subtle_button(
-    id: (&'static str, usize),
-    label: impl Into<SharedString>,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let label: SharedString = label.into();
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(5.))
-        .h(px(30.))
-        .px(px(11.))
-        .rounded(px(8.))
-        .bg(rgb(BG_BUTTON))
-        .border_1()
-        .border_color(rgb(BORDER_STRONG))
-        .when(enabled, |el| {
-            el.cursor_pointer()
-                .hover(|s| s.bg(rgb(BG_BUTTON_HOVER)).border_color(rgb(0x44546B)))
-                .active(|s| s.bg(rgb(0x151C27)))
-                .on_click(on_click)
-        })
-        .child(
-            div()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(if enabled { TEXT_PRIMARY } else { TEXT_FAINT }))
-                .child(label),
-        )
-}
-
-fn primary_button(
-    id: (&'static str, usize),
-    label: impl Into<SharedString>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let label: SharedString = label.into();
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .h(px(32.))
-        .px(px(15.))
-        .rounded(px(9.))
-        .bg(rgb(ACCENT))
-        .border_1()
-        .border_color(rgb(ACCENT))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(ACCENT_HOVER)))
-        .active(|s| s.bg(rgb(ACCENT_ACTIVE)))
-        .on_click(on_click)
-        .child(
-            div()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(ACCENT_TEXT))
-                .child(label),
-        )
-}
-
-fn setting_row(label: &'static str, hint: &'static str, control: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(16.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(hint),
-                ),
-        )
-        .child(control)
-}
-
-fn stage_label(stage: &str, phase: RunPhase) -> String {
+fn stage_title(stage: &str, phase: RunPhase) -> String {
     match phase {
         RunPhase::Idle => "Ready".to_string(),
         RunPhase::Completed => "Separation complete".to_string(),
         RunPhase::Failed => "Separation failed".to_string(),
         RunPhase::Cancelled => "Cancelled".to_string(),
         RunPhase::Running | RunPhase::Cancelling => match stage {
-            "starting" => "Launching MLX engine".to_string(),
-            "preparing" => "Preparing Apple MLX runtime".to_string(),
-            "downloading" => "Downloading checkpoint".to_string(),
-            "converting" => "Converting weights to MLX".to_string(),
-            "loading" => "Loading MLX model".to_string(),
+            "starting" => "Starting".to_string(),
+            "preparing" => "Preparing runtime".to_string(),
+            "downloading" => "Downloading model".to_string(),
+            "converting" => "Preparing weights".to_string(),
+            "loading" => "Loading model".to_string(),
             "decoding" => "Decoding audio".to_string(),
-            "separating" => "Separating stems".to_string(),
+            "separating" => "Separating".to_string(),
             "writing" => "Writing stems".to_string(),
             "cancelling" => "Cancelling".to_string(),
             "done" => "Finishing up".to_string(),
@@ -1519,14 +2018,27 @@ fn stage_label(stage: &str, phase: RunPhase) -> String {
     }
 }
 
+fn format_eta_remaining(eta_s: f64) -> String {
+    if !eta_s.is_finite() || eta_s <= 0.0 {
+        return "finishing".to_string();
+    }
+    let secs = eta_s.round() as u64;
+    if secs >= 60 {
+        format!("~{}m {:02}s remaining", secs / 60, secs % 60)
+    } else {
+        format!("~{secs}s remaining")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
-impl Render for DeFormerApp {
+impl Render for StemLabApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let th = Theme::for_dark(self.is_dark());
         let modal_overlay = if self.modal != Modal::None {
-            Some(self.render_modal(cx))
+            Some(self.render_modal(&th, cx))
         } else {
             None
         };
@@ -1535,8 +2047,8 @@ impl Render for DeFormerApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_ROOT))
-            .text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(th.canvas_bg))
+            .text_color(rgb(th.text_primary))
             .font_family(".SystemUIFont")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
@@ -1546,143 +2058,343 @@ impl Render for DeFormerApp {
                 this.handle_drop(paths);
                 cx.notify();
             }))
-            .child(self.render_header(cx))
             .child(
                 div()
-                    .id("content-scroll")
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_handle)
+                    .child(self.render_sidebar(&th, cx))
                     .child(
                         div()
-                            .w_full()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
                             .flex()
                             .flex_col()
-                            .gap(px(12.))
-                            .px(px(20.))
-                            .pt(px(12.))
-                            .pb(px(16.))
-                            .child(self.render_input_card(cx))
-                            .child(self.render_settings_card(cx))
-                            .when(
-                                !self.results.is_empty() || self.done_summary.is_some(),
-                                |el| el.child(self.render_results_card(cx)),
+                            .bg(rgb(th.canvas_bg))
+                            .child(self.render_workspace_header(&th, cx))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .id("content-scroll")
+                                            .size_full()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.scroll_handle)
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(18.))
+                                                    .px(px(24.))
+                                                    .pt(px(4.))
+                                                    .pb(px(24.))
+                                                    .child(self.render_io_card(&th, cx))
+                                                    .child(self.render_options_card(&th, cx))
+                                                    .when(
+                                                        self.download_active
+                                                            && self.modal != Modal::FirstRunSetup,
+                                                        |el| el.child(self.render_download_card(&th)),
+                                                    )
+                                                    .when(self.phase != RunPhase::Idle, |el| {
+                                                        el.child(self.render_progress_card(&th))
+                                                    })
+                                                    .when(
+                                                        !self.results.is_empty()
+                                                            || self.done_summary.is_some(),
+                                                        |el| {
+                                                            el.child(
+                                                                self.render_results_card(&th, cx),
+                                                            )
+                                                        },
+                                                    ),
+                                            ),
+                                    )
+                                    .when_some(render_scrollbar(&self.scroll_handle, &th), |el, bar| {
+                                        el.child(bar)
+                                    }),
                             )
-                            .child(self.render_footer()),
+                            .child(self.render_footer(&th, cx)),
                     ),
-            )
-            // Pinned transport dock: Separate / Cancel + live progress stay visible while scrolling.
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(20.))
-                    .pt(px(10.))
-                    .pb(px(14.))
-                    .bg(rgb(0x0C1016))
-                    .border_t_1()
-                    .border_color(rgb(0x1B2431))
-                    .child(self.render_action_card(cx)),
             )
             .when_some(modal_overlay, |el, overlay| el.child(overlay))
     }
 }
 
-impl DeFormerApp {
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let backend_ok = self.root_path.is_some() && self.uv_path.is_some();
-        let busy = self.is_busy();
+impl StemLabApp {
+    // -- Sidebar ----------------------------------------------------------
+
+    fn render_sidebar(&self, th: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let interactive = !self.is_locked();
         div()
-            .w_full()
+            .w(px(232.))
+            .h_full()
+            .flex_shrink_0()
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px(px(20.))
-            .pt(px(18.))
-            .pb(px(12.))
+            .flex_col()
+            .bg(rgb(th.sidebar_bg))
+            .border_r_1()
+            .border_color(rgba(th.divider))
+            // Clean 52px traffic-light zone; no title cluttering the sidebar header.
+            .child(div().h(px(52.)).w_full().flex_shrink_0())
             .child(
                 div()
+                    .id("sidebar-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(10.))
+                    .pb(px(10.))
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(11.))
-                    .child(logo_mark(34.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("DeFormer Studio"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(format!(
-                                        "v{APP_VERSION} · 12-stem source separation · Apple MLX on-device"
-                                    )),
-                            ),
+                    .flex_col()
+                    .child(section_header("STEM FISSION", th))
+                    .children(
+                        ModelId::FISSION_MODELS
+                            .into_iter()
+                            .map(|model| self.render_sidebar_row(model, th, interactive, cx)),
+                    )
+                    .child(section_header("DEFORMER", th))
+                    .children(
+                        ModelId::DEFORMER_MODELS
+                            .into_iter()
+                            .map(|model| self.render_sidebar_row(model, th, interactive, cx)),
                     ),
             )
             .child(
                 div()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(rgba(th.divider))
+                    .px(px(10.))
+                    .py(px(8.))
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(7.))
-                    .child(subtle_button(
-                        ("open-prefs", 0),
-                        "Preferences",
-                        !busy,
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_preferences(window, cx);
-                        }),
-                    ))
-                    .child(subtle_button(
-                        ("open-about", 1),
-                        "About",
-                        true,
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_about(window, cx);
-                        }),
-                    ))
+                    .flex_col()
+                    .gap(px(1.))
                     .child(
                         div()
+                            .id("open-settings")
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(8.))
                             .px(px(10.))
-                            .py(px(5.))
-                            .rounded_full()
-                            .bg(rgb(0x101B1C))
-                            .border_1()
-                            .border_color(rgb(0x1E3C38))
-                            .child(div().size(px(6.)).rounded_full().bg(rgb(if backend_ok { SUCCESS } else { DANGER })))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if backend_ok { 0x86E6CC } else { DANGER_TEXT }))
-                                    .child(if backend_ok { "MLX · fp16" } else { "Backend missing" }),
-                            ),
+                            .py(px(7.))
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if interactive {
+                                th.text_primary
+                            } else {
+                                th.text_tertiary
+                            }))
+                            .when(interactive, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(rgba(th.hover_fill)))
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, window, cx| {
+                                            this.open_preferences(window, cx);
+                                        },
+                                    ))
+                            })
+                            .child("Settings…"),
+                    )
+                    .child(
+                        div()
+                            .id("open-about")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if !self.download_active {
+                                th.text_primary
+                            } else {
+                                th.text_tertiary
+                            }))
+                            .when(!self.download_active, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(rgba(th.hover_fill)))
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, window, cx| {
+                                            this.open_about(window, cx);
+                                        },
+                                    ))
+                            })
+                            .child("About StemLab"),
                     ),
             )
     }
 
-    fn render_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar_row(
+        &self,
+        model: ModelId,
+        th: &Theme,
+        interactive: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.model == model;
+        let cached = self.is_model_cached(model);
+        let base = div()
+            .id(("sidebar-model", model.index()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(6.))
+            .when(selected, |el| el.bg(rgba(th.accent_tint)))
+            .when(selected && interactive, |el| el.cursor_pointer())
+            .when(!selected && interactive, |el| {
+                el.cursor_pointer().hover(|s| s.bg(rgba(th.hover_fill)))
+            })
+            .when(interactive, |el| {
+                el.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.select_model(model, cx);
+                }))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(txt(
+                        model.display_name(),
+                        13.,
+                        if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        },
+                        th.text_primary,
+                    ))
+                    .child(txt(
+                        model.sidebar_detail(),
+                        11.,
+                        FontWeight::NORMAL,
+                        th.text_secondary,
+                    )),
+            )
+            .child(
+                div()
+                    .size(px(7.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(if cached { th.success } else { th.text_tertiary })),
+            );
+        base
+    }
+
+    // -- Workspace toolbar / header --------------------------------------
+
+    fn render_workspace_header(&self, th: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let model = self.model;
+        let cached = self.is_model_cached(model);
+        let locked = self.is_locked();
+        let right: AnyElement = if cached {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded_full()
+                .bg(rgb(th.card_bg))
+                .border_1()
+                .border_color(rgba(th.card_border))
+                .child(div().size(px(7.)).rounded_full().bg(rgb(th.success)))
+                .child(txt("Ready", 12., FontWeight::MEDIUM, th.text_primary))
+                .into_any_element()
+        } else if self.download_active {
+            let pct = self
+                .download_state
+                .as_ref()
+                .map(|state| state.percent_label())
+                .unwrap_or_else(|| "…".to_string());
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded_full()
+                .bg(rgba(th.accent_tint))
+                .border_1()
+                .border_color(rgba(th.accent_border))
+                .child(txt(
+                    format!("Downloading {pct}"),
+                    12.,
+                    FontWeight::MEDIUM,
+                    th.text_primary,
+                ))
+                .into_any_element()
+        } else {
+            secondary_button(
+                ("header-download", model.index()),
+                format!("Download ({})", model.download_size_label()),
+                !locked,
+                th,
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.start_model_download(model, cx);
+                }),
+            )
+            .into_any_element()
+        };
+        div()
+            .w_full()
+            .h(px(52.))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .px(px(24.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .min_w_0()
+                    .child(txt(
+                        model.full_name(),
+                        17.,
+                        FontWeight::SEMIBOLD,
+                        th.text_primary,
+                    ))
+                    .child(txt(
+                        model.header_subtitle(),
+                        12.,
+                        FontWeight::NORMAL,
+                        th.text_secondary,
+                    )),
+            )
+            .child(right)
+    }
+
+    // -- Sheet overlay ----------------------------------------------------
+
+    fn render_modal(&self, th: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let panel: Div = match self.modal {
-            Modal::Preferences => self.render_preferences_modal(cx),
-            Modal::About => self.render_about_modal(cx),
-            Modal::FirstRunSetup => self.render_first_run_modal(cx),
+            Modal::Settings => self.render_settings_sheet(th, cx),
+            Modal::About => self.render_about_sheet(th, cx),
+            Modal::FirstRunSetup => self.render_first_run_sheet(th, cx),
             Modal::None => return div().into_any_element(),
         };
         div()
@@ -1694,20 +2406,24 @@ impl DeFormerApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x04070BDB))
+            .bg(rgba(th.backdrop))
             .occlude()
             .child(panel)
             .into_any_element()
     }
 
-    fn first_run_download_option(
+    // -- First-run setup sheet -------------------------------------------
+
+    fn first_run_option(
         &self,
         index: usize,
         title: &'static str,
+        badge: Option<&'static str>,
         detail: &'static str,
-        size: &'static str,
-        featured: bool,
+        size_label: &'static str,
         models: Vec<String>,
+        featured: bool,
+        th: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
@@ -1718,13 +2434,17 @@ impl DeFormerApp {
             .justify_between()
             .gap(px(12.))
             .px(px(14.))
-            .py(px(10.))
-            .rounded(px(11.))
-            .bg(rgb(if featured { 0x1A2637 } else { BG_WELL }))
+            .py(px(11.))
+            .rounded(px(9.))
+            .bg(rgb(th.card_bg))
             .border_1()
-            .border_color(rgb(if featured { 0x40516A } else { BORDER }))
+            .border_color(rgba(if featured {
+                th.accent_border
+            } else {
+                th.card_border
+            }))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x1E2A3C)).border_color(rgb(0x4A6285)))
+            .hover(|s| s.bg(rgb(th.button_hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.start_first_run_download(models.clone(), cx);
             }))
@@ -1732,128 +2452,93 @@ impl DeFormerApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(3.))
                     .min_w_0()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(7.))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child(title),
-                            )
-                            .when(featured, |el| {
+                            .gap(px(8.))
+                            .child(txt(title, 13.5, FontWeight::SEMIBOLD, th.text_primary))
+                            .when_some(badge, |el, badge| {
                                 el.child(
                                     div()
-                                        .px(px(6.))
-                                        .py(px(1.))
+                                        .px(px(7.))
+                                        .py(px(1.5))
                                         .rounded(px(4.))
-                                        .bg(rgb(0x11302D))
-                                        .border_1()
-                                        .border_color(rgb(0x1F5C55))
-                                        .text_size(px(8.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(TEAL))
-                                        .child("RECOMMENDED"),
+                                        .bg(rgba(th.accent_tint))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(th.accent))
+                                        .child(badge),
                                 )
                             }),
                     )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(detail),
-                    ),
+                    .child(txt(detail, 11.5, FontWeight::NORMAL, th.text_secondary)),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(12.))
+                    .child(mono_txt(size_label, 11., FontWeight::NORMAL, th.text_secondary))
                     .child(
                         div()
-                            .font_family("Menlo")
-                            .text_size(px(10.5))
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(size),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .py(px(5.))
+                            .px(px(12.))
+                            .py(px(6.))
                             .rounded(px(7.))
-                            .bg(rgb(ACCENT))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(ACCENT_TEXT))
+                            .bg(rgb(th.accent))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(th.accent_text))
                             .child("Download"),
                     ),
             )
     }
 
-    fn render_first_run_modal(&self, cx: &mut Context<Self>) -> Div {
+    fn render_first_run_sheet(&self, th: &Theme, cx: &mut Context<Self>) -> Div {
         let body: Div = if self.download_active {
-            let state = self.download_state.as_ref();
-            let (message, overall_fraction, pct_label, bytes_line, file_line) = match state {
-                Some(state) => {
-                    let overall = if state.file_count > 0 {
-                        let pct = state.percent.unwrap_or(0.0).clamp(0.0, 100.0);
-                        ((state.file_index.saturating_sub(1) as f64 + pct / 100.0)
-                            / state.file_count as f64)
-                            .clamp(0.0, 1.0)
-                    } else if let Some(total) = state.bytes_total.filter(|total| *total > 0) {
-                        (state.bytes_downloaded as f64 / total as f64).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let bytes = match state.bytes_total {
-                        Some(total) if total > 0 => format!(
-                            "{} / {}",
-                            format_bytes(state.bytes_downloaded),
-                            format_bytes(total)
-                        ),
-                        _ => format!("{} downloaded", format_bytes(state.bytes_downloaded)),
-                    };
-                    let file = match (&state.filename, state.file_count) {
-                        (Some(name), count) if count > 0 => format!(
-                            "{} · File {} of {}",
-                            name, state.file_index, count
-                        ),
+            let (
+                message,
+                overall_fraction,
+                pct_label,
+                bytes_line,
+                file_line,
+            ) = match &self.download_state {
+                Some(state) => (
+                    state.message.clone(),
+                    state.overall_fraction(),
+                    state.percent_label(),
+                    state.bytes_label(),
+                    match (&state.filename, state.file_count) {
+                        (Some(name), count) if count > 0 => {
+                            format!("{} · File {} of {}", name, state.file_index, count)
+                        }
                         (Some(name), _) => name.clone(),
-                        _ => format!("Repository: {}", self.mlx_hf_repo),
-                    };
-                    (
-                        state.message.clone(),
-                        overall as f32,
-                        format!("{}%", (overall * 100.0).round() as u32),
-                        bytes,
-                        file,
-                    )
-                }
+                        _ => format!("Repository: {}", state.repository),
+                    },
+                ),
                 None => (
-                    "Preparing download...".to_string(),
+                    "Preparing download…".to_string(),
                     0.0,
                     "0%".to_string(),
                     "0 B downloaded".to_string(),
-                    format!("Repository: {}", self.mlx_hf_repo),
+                    "Waiting for Hugging Face…".to_string(),
                 ),
             };
-
             div()
                 .flex()
                 .flex_col()
                 .gap(px(12.))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child("Downloading pre-converted Apple MLX fp16 weights from Hugging Face. This one-time download is stored locally, and the workspace unlocks automatically when it finishes."),
+                        .text_size(px(12.5))
+                        .text_color(rgb(th.text_secondary))
+                        .child(
+                            "Downloading pre-converted Apple MLX weights from Hugging Face. This one-time download is stored locally, and the workspace unlocks automatically when it finishes.",
+                        ),
                 )
                 .child(
                     div()
@@ -1861,48 +2546,45 @@ impl DeFormerApp {
                         .flex_col()
                         .gap(px(8.))
                         .p(px(12.))
-                        .rounded(px(11.))
-                        .bg(rgb(BG_WELL))
+                        .rounded(px(9.))
+                        .bg(rgb(th.card_bg))
                         .border_1()
-                        .border_color(rgb(0x1B2430))
+                        .border_color(rgba(th.card_border))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(div().size(px(7.)).rounded_full().bg(rgb(ACCENT)))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(th.text_primary))
                                         .child(message),
                                 )
-                                .child(
-                                    div()
-                                        .font_family("Menlo")
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(ACCENT))
-                                        .child(pct_label),
-                                ),
+                                .child(mono_txt(
+                                    pct_label,
+                                    11.,
+                                    FontWeight::SEMIBOLD,
+                                    th.accent,
+                                )),
                         )
                         .child(
                             div()
                                 .w_full()
-                                .h(px(7.))
+                                .h(px(6.))
                                 .rounded_full()
-                                .bg(rgb(0x19222E))
+                                .bg(rgb(th.track_bg))
                                 .overflow_hidden()
                                 .child(
                                     div()
                                         .h_full()
                                         .rounded_full()
-                                        .bg(rgb(ACCENT))
+                                        .bg(rgb(th.accent))
                                         .w(relative(overall_fraction.max(0.015))),
                                 ),
                         )
@@ -1913,29 +2595,31 @@ impl DeFormerApp {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.))
+                                .child(mono_txt(
+                                    bytes_line,
+                                    10.5,
+                                    FontWeight::NORMAL,
+                                    th.text_secondary,
+                                ))
                                 .child(
                                     div()
-                                        .font_family("Menlo")
-                                        .text_size(px(10.))
-                                        .text_color(rgb(TEXT_SECONDARY))
-                                        .child(bytes_line),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("Menlo")
-                                        .text_size(px(10.))
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(th.text_secondary))
+                                        .truncate()
                                         .child(file_line),
                                 ),
                         ),
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
-                        .text_color(rgb(TEXT_FAINT))
+                        .text_size(px(10.5))
+                        .text_color(rgb(th.text_tertiary))
                         .child(format!(
-                            "Saving to ~/.cache/deformer-stems/mlx/ · Repository: {}",
-                            self.mlx_hf_repo
+                            "Saving to ~/.cache/deformer-stems/mlx/ · {}",
+                            self.download_state
+                                .as_ref()
+                                .map(|state| state.repository.as_str())
+                                .unwrap_or(self.fission_hf_repo.as_str())
                         )),
                 )
         } else {
@@ -1943,62 +2627,71 @@ impl DeFormerApp {
             if let Some(error) = &self.download_error {
                 options = options.child(
                     div()
-                        .px(px(10.))
+                        .px(px(11.))
                         .py(px(8.))
                         .rounded(px(8.))
-                        .bg(rgb(DANGER_BG))
+                        .bg(rgba(th.danger_tint))
                         .border_1()
-                        .border_color(rgb(DANGER_BORDER))
-                        .text_size(px(10.5))
-                        .text_color(rgb(DANGER_TEXT))
+                        .border_color(rgba(th.danger_border))
+                        .text_size(px(11.5))
+                        .text_color(rgb(th.danger))
                         .child(error.clone()),
                 );
             }
             options
-                .child(self.first_run_download_option(
+                .child(self.first_run_option(
                     0,
-                    "Download DeFormer-S",
-                    "Fast · 46M parameters · 12 stems",
-                    model_download_size_label("s"),
+                    "Stem Fission v1-Small",
+                    Some("Recommended"),
+                    "Fast 4-stem · MIT · ~4 GB unified memory",
+                    "~1.8 GB",
+                    vec!["fission-small".into()],
                     true,
-                    vec!["s".into()],
+                    th,
                     cx,
                 ))
-                .child(self.first_run_download_option(
+                .child(self.first_run_option(
                     1,
-                    "Download DeFormer-M",
-                    "High Quality · 152.5M parameters · 12 stems",
-                    model_download_size_label("m"),
+                    "Stem Fission v1-Large",
+                    None,
+                    "Studio 4-stem · MIT · ~7 GB unified memory",
+                    "~5.4 GB",
+                    vec!["fission-large".into()],
                     false,
-                    vec!["m".into()],
+                    th,
                     cx,
                 ))
-                .child(self.first_run_download_option(
+                .child(self.first_run_option(
                     2,
-                    "Download Both",
-                    "DeFormer-S + DeFormer-M saved for offline use",
-                    "~379 MB",
+                    "DeFormer-S",
+                    None,
+                    "Fast 12-stem · CC-BY-NC-4.0 · 16 GB+ unified memory",
+                    "~88 MB",
+                    vec!["s".into()],
                     false,
-                    vec!["s".into(), "m".into()],
+                    th,
                     cx,
                 ))
                 .child(
                     div()
                         .pt(px(2.))
-                        .text_size(px(9.5))
-                        .text_color(rgb(TEXT_FAINT))
-                        .child("Not sure yet? Skip for now — nothing is downloaded automatically. You can choose later, and we will always ask before downloading a missing model."),
+                        .text_size(px(11.))
+                        .text_color(rgb(th.text_tertiary))
+                        .child(
+                            "Not sure yet? Skip for now — nothing is downloaded automatically. StemLab always asks before downloading a missing model.",
+                        ),
                 )
         };
 
         let mut panel = div()
-            .w(px(632.))
+            .w(px(600.))
             .flex()
             .flex_col()
-            .bg(rgb(0x121821))
+            .bg(rgb(th.sheet_bg))
             .border_1()
-            .border_color(rgb(0x334155))
-            .rounded(px(16.))
+            .border_color(rgba(th.sheet_border))
+            .rounded(px(12.))
+            .shadow_xl()
             .overflow_hidden()
             .child(
                 div()
@@ -2006,68 +2699,49 @@ impl DeFormerApp {
                     .flex_row()
                     .items_center()
                     .gap(px(12.))
-                    .px(px(20.))
-                    .py(px(16.))
-                    .bg(rgb(0x151D28))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(logo_mark(42.))
+                    .px(px(22.))
+                    .pt(px(20.))
+                    .pb(px(8.))
+                    .child(
+                        img(self.app_icon.clone())
+                            .size(px(56.))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(17.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .child("Welcome to DeFormer Studio"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(7.))
-                                            .py(px(1.5))
-                                            .rounded(px(5.))
-                                            .bg(rgb(0x273243))
-                                            .border_1()
-                                            .border_color(rgb(0x40516A))
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(ACCENT))
-                                            .child("FIRST-RUN SETUP"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("Choose which Apple MLX model weights to download from Hugging Face"),
-                            ),
+                            .child(txt(
+                                "Welcome to StemLab",
+                                19.,
+                                FontWeight::SEMIBOLD,
+                                th.text_primary,
+                            ))
+                            .child(txt(
+                                "Choose a model to set up on-device stem separation",
+                                12.,
+                                FontWeight::NORMAL,
+                                th.text_secondary,
+                            )),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
-                    .px(px(20.))
-                    .py(px(16.))
+                    .gap(px(14.))
+                    .px(px(22.))
+                    .pt(px(6.))
+                    .pb(px(16.))
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(format!(
-                                "DeFormer Studio runs Meta FAIR's DeFormer locally on Apple Silicon using pre-converted Apple MLX fp16 weights from Hugging Face ({}). The model weights are licensed CC-BY-NC-4.0 for non-commercial / personal use.",
-                                DEFAULT_MLX_HF_REPO
-                            )),
+                            .text_size(px(12.5))
+                            .text_color(rgb(th.text_secondary))
+                            .child(
+                                "StemLab runs Stem Fission and DeFormer locally on Apple Silicon with Apple MLX. Nothing downloads silently — pick a model to fetch weights from Hugging Face, or skip for now.",
+                            ),
                     )
                     .child(body),
             );
@@ -2076,16 +2750,16 @@ impl DeFormerApp {
             if self.download_active {
                 panel = panel.child(
                     div()
-                        .mx(px(20.))
+                        .mx(px(22.))
                         .mb(px(8.))
-                        .px(px(10.))
-                        .py(px(7.))
+                        .px(px(11.))
+                        .py(px(8.))
                         .rounded(px(8.))
-                        .bg(rgb(DANGER_BG))
+                        .bg(rgba(th.danger_tint))
                         .border_1()
-                        .border_color(rgb(DANGER_BORDER))
-                        .text_size(px(10.5))
-                        .text_color(rgb(DANGER_TEXT))
+                        .border_color(rgba(th.danger_border))
+                        .text_size(px(11.5))
+                        .text_color(rgb(th.danger))
                         .child(error.clone()),
                 );
             }
@@ -2097,25 +2771,26 @@ impl DeFormerApp {
                 .flex_row()
                 .items_center()
                 .gap(px(10.))
-                .px(px(20.))
+                .px(px(22.))
                 .py(px(12.))
                 .border_t_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgba(th.divider))
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(9.5))
-                        .text_color(rgb(TEXT_FAINT))
+                        .text_size(px(11.))
+                        .text_color(rgb(th.text_tertiary))
                         .child(if self.download_active {
-                            "Keep DeFormer Studio open while the weights finish downloading."
+                            "Keep StemLab open while the weights finish downloading."
                         } else {
-                            "Explicit opt-in · no automatic downloads · cached in ~/.cache/deformer-stems/mlx/"
+                            "Explicit opt-in · cached in ~/.cache/deformer-stems/mlx/"
                         }),
                 )
-                .child(subtle_button(
+                .child(secondary_button(
                     ("first-run-skip", 0),
                     "Skip for now",
                     !self.download_active,
+                    th,
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.skip_first_run(cx);
                     }),
@@ -2123,38 +2798,45 @@ impl DeFormerApp {
         )
     }
 
-    fn render_about_modal(&self, cx: &mut Context<Self>) -> Div {
-        let links: [(&str, &str, &str); 4] = [
+    // -- About sheet ------------------------------------------------------
+
+    fn render_about_sheet(&self, th: &Theme, cx: &mut Context<Self>) -> Div {
+        let links: [(&str, &str, &str); 5] = [
             (
                 "GitHub",
                 "github.com/jake-101/deformer-stems",
                 "https://github.com/jake-101/deformer-stems",
             ),
             (
-                "MLX Weights",
+                "Stem Fission MLX Weights",
+                "huggingface.co/jasperketon3/stem-fission-mlx",
+                "https://huggingface.co/jasperketon3/stem-fission-mlx",
+            ),
+            (
+                "DeFormer MLX Weights",
                 "huggingface.co/jasperketon3/DeFormer-MLX",
                 "https://huggingface.co/jasperketon3/DeFormer-MLX",
             ),
             (
-                "Upstream DeFormer",
+                "Meta FAIR Stem Fission",
+                "github.com/facebookresearch/stem-fission",
+                "https://github.com/facebookresearch/stem-fission",
+            ),
+            (
+                "Meta FAIR DeFormer",
                 "github.com/facebookresearch/DeFormer",
                 "https://github.com/facebookresearch/DeFormer",
             ),
-            (
-                "Paper",
-                "arxiv.org/pdf/2612.27220",
-                "https://arxiv.org/pdf/2612.27220",
-            ),
         ];
-
         div()
-            .w(px(568.))
+            .w(px(560.))
             .flex()
             .flex_col()
-            .bg(rgb(0x121821))
+            .bg(rgb(th.sheet_bg))
             .border_1()
-            .border_color(rgb(0x334155))
-            .rounded(px(16.))
+            .border_color(rgba(th.sheet_border))
+            .rounded(px(12.))
+            .shadow_xl()
             .overflow_hidden()
             .child(
                 div()
@@ -2162,153 +2844,149 @@ impl DeFormerApp {
                     .flex_row()
                     .items_center()
                     .gap(px(12.))
-                    .px(px(20.))
-                    .py(px(16.))
-                    .bg(rgb(0x151D28))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(logo_mark(42.))
+                    .px(px(22.))
+                    .py(px(18.))
+                    .child(
+                        img(self.app_icon.clone())
+                            .size(px(64.))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(18.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .child(APP_NAME),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(7.))
-                                            .py(px(1.5))
-                                            .rounded(px(5.))
-                                            .bg(rgb(0x273243))
-                                            .border_1()
-                                            .border_color(rgb(0x40516A))
-                                            .font_family("Menlo")
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(ACCENT))
-                                            .child(format!("v{APP_VERSION}")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("Apple Silicon MLX on-device 12-stem source separation"),
-                            ),
+                            .child(txt(APP_NAME, 20., FontWeight::SEMIBOLD, th.text_primary))
+                            .child(txt(
+                                format!("v{} · Apple Silicon MLX Stem Separation", APP_VERSION),
+                                12.,
+                                FontWeight::NORMAL,
+                                th.text_secondary,
+                            )),
                     )
-                    .child(subtle_button(
+                    .child(secondary_button(
                         ("about-close", 0),
                         "Close",
                         true,
+                        th,
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.close_modal(cx);
                         }),
                     )),
             )
+            .child(hairline(th))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .px(px(20.))
+                    .px(px(22.))
                     .py(px(16.))
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_size(px(12.5))
+                            .text_color(rgb(th.text_secondary))
                             .child(
-                                "Runs Meta FAIR's DeFormer natively on Apple Silicon with Apple MLX fp16 — no PyTorch, no Homebrew, and your audio never leaves this Mac.",
+                                "Runs Stem Fission and DeFormer natively on Apple Silicon with Apple MLX — no PyTorch, no Homebrew, and your audio never leaves this Mac.",
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(th.text_tertiary))
                             .child("LINKS"),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
-                            .children(links.into_iter().enumerate().map(|(idx, (label, shown, url))| {
-                                div()
-                                    .id(("about-link", idx))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(10.))
-                                    .px(px(11.))
-                                    .py(px(8.))
-                                    .rounded(px(9.))
-                                    .bg(rgb(BG_WELL))
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x16202C)).border_color(rgb(0x44546B)))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.open_url(url);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .child(label),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family("Menlo")
-                                            .text_size(px(10.))
-                                            .text_color(rgb(ACCENT))
-                                            .child(format!("{shown} ↗")),
-                                    )
-                            })),
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(th.card_border))
+                            .bg(rgb(th.card_bg))
+                            .overflow_hidden()
+                            .children(links.into_iter().enumerate().map(
+                                |(idx, (label, shown, url))| {
+                                    div()
+                                        .id(("about-link", idx))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.))
+                                        .px(px(12.))
+                                        .py(px(8.))
+                                        .when(idx > 0, |el| {
+                                            el.border_t_1().border_color(rgba(th.divider))
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(th.button_hover)))
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.open_url(url);
+                                            cx.notify();
+                                        }))
+                                        .child(txt(
+                                            label,
+                                            12.5,
+                                            FontWeight::MEDIUM,
+                                            th.text_primary,
+                                        ))
+                                        .child(txt(
+                                            shown,
+                                            11.,
+                                            FontWeight::NORMAL,
+                                            th.text_secondary,
+                                        ))
+                                },
+                            )),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(5.))
+                            .gap(px(8.))
                             .px(px(12.))
                             .py(px(10.))
-                            .rounded(px(10.))
-                            .bg(rgb(0x1B160C))
+                            .rounded(px(8.))
+                            .bg(rgb(th.card_bg))
                             .border_1()
-                            .border_color(rgb(0x4B3B1C))
+                            .border_color(rgba(th.card_border))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(ACCENT))
-                                    .child("CC-BY-NC-4.0 · Non-commercial attribution"),
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(th.text_primary))
+                                    .child("Stem Fission · MIT License"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(th.text_secondary))
                                     .child(
-                                        "DeFormer model architecture and research by Or Tal and Yossi Adi (Meta FAIR). The Apple MLX port, converted MLX weights, and DeFormer Studio are adapted from Meta FAIR's DeFormer and licensed under Creative Commons Attribution-NonCommercial 4.0 International (CC-BY-NC-4.0). Non-commercial use only.",
+                                        "Stem Fission model architecture, MLX port, and converted MLX weights are provided under the MIT License (PupuM2D).",
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(2.))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(th.text_primary))
+                                    .child("DeFormer · CC-BY-NC-4.0"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(th.text_secondary))
+                                    .child(
+                                        "DeFormer model architecture, MLX port, and MLX weights are licensed under Creative Commons Attribution-NonCommercial 4.0 International (CC-BY-NC-4.0). Non-commercial use only.",
                                     ),
                             ),
                     ),
             )
+            .child(hairline(th))
             .child(
                 div()
                     .flex()
@@ -2316,20 +2994,19 @@ impl DeFormerApp {
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
-                    .px(px(20.))
+                    .px(px(22.))
                     .py(px(12.))
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_size(px(9.5))
-                            .text_color(rgb(TEXT_FAINT))
-                            .child(format!("DeFormer Studio v{APP_VERSION} · macOS · Apple Silicon")),
-                    )
+                    .child(txt(
+                        format!("{} v{} · macOS · Apple Silicon", APP_NAME, APP_VERSION),
+                        11.,
+                        FontWeight::NORMAL,
+                        th.text_tertiary,
+                    ))
                     .child(primary_button(
                         ("about-done", 1),
-                        "Close",
+                        "Done",
+                        true,
+                        th,
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.close_modal(cx);
                         }),
@@ -2337,94 +3014,141 @@ impl DeFormerApp {
             )
     }
 
-    fn render_preferences_modal(&self, cx: &mut Context<Self>) -> Div {
+    // -- Settings sheet ---------------------------------------------------
+
+    fn render_settings_sheet(&self, th: &Theme, cx: &mut Context<Self>) -> Div {
         let draft = &self.draft;
 
-        let model_control = div()
-            .flex()
-            .flex_row()
-            .gap(px(4.))
-            .p(px(3.))
-            .rounded(px(11.))
-            .bg(rgb(BG_WELL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .children([ModelPreset::Fast, ModelPreset::HighQuality].into_iter().map(|preset| {
-                let value = preset.cli_value();
-                let active = draft.default_model == value;
-                let idx = if preset == ModelPreset::Fast { 0 } else { 1 };
+        let tabs_control = segment_track(th).children(
+            [
+                (SettingsTab::General, "General"),
+                (SettingsTab::ModelsCache, "Models & Cache"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (tab, label))| {
+                let active = self.settings_tab == tab;
                 segment_button(
-                    ("pref-model", idx),
+                    ("pref-tab", idx),
+                    label,
                     active,
-                    preset.label(),
-                    Some(preset.detail()),
-                    Some(146.),
+                    true,
+                    th,
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.draft.default_model = value.to_string();
+                        this.settings_tab = tab;
+                        this.editing_repo = None;
+                        this.settings_scroll.set_offset(point(px(0.), px(0.)));
+                        this.last_settings_scroll = (0.0, 0.0);
                         cx.notify();
                     }),
                 )
-            }));
+            }),
+        );
 
-        let overlap_control = div()
-            .flex()
-            .flex_row()
-            .gap(px(4.))
-            .p(px(3.))
-            .rounded(px(11.))
-            .bg(rgb(BG_WELL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .children(
-                [OverlapPreset::Fast, OverlapPreset::Balanced, OverlapPreset::Draft]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, preset)| {
-                        let value = preset.cli_value().parse::<f64>().unwrap_or(0.25);
-                        let active = (draft.default_overlap - value).abs() < 1e-6;
-                        segment_button(
-                            ("pref-overlap", idx),
-                            active,
-                            preset.label(),
-                            Some(preset.detail()),
-                            Some(98.),
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.draft.default_overlap = value;
-                                cx.notify();
-                            }),
-                        )
-                    }),
-            );
+        let appearance_control = segment_track(th).children(
+            AppearancePref::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(idx, pref)| {
+                    let active = draft.appearance_pref() == pref;
+                    segment_button(
+                        ("pref-appearance", idx),
+                        pref.label(),
+                        active,
+                        true,
+                        th,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.draft.appearance = pref.cli_value().to_string();
+                            cx.notify();
+                        }),
+                    )
+                }),
+        );
 
-        let format_control = div()
-            .flex()
-            .flex_row()
-            .gap(px(4.))
-            .p(px(3.))
-            .rounded(px(11.))
-            .bg(rgb(BG_WELL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .children(
-                [OutputFormat::Wav, OutputFormat::Flac, OutputFormat::Mp3]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, format)| {
-                        let value = format.cli_value();
-                        let active = draft.default_format == value;
-                        segment_button(
-                            ("pref-format", idx),
-                            active,
-                            format.label(),
-                            None,
-                            Some(62.),
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.draft.default_format = value.to_string();
-                                cx.notify();
-                            }),
-                        )
-                    }),
-            );
+        let model_control = segment_track(th).children(
+            ModelId::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(idx, model)| {
+                    let active = draft.model_id() == model;
+                    segment_button(
+                        ("pref-model", idx),
+                        model.display_name(),
+                        active,
+                        true,
+                        th,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.draft.default_model = model.cli_value().to_string();
+                            if model.is_fission() {
+                                this.draft.default_fission_quality =
+                                    model.default_quality().cli_value().to_string();
+                            }
+                            cx.notify();
+                        }),
+                    )
+                }),
+        );
+
+        let quality_control = segment_track(th).children(
+            [FissionQuality::Medium, FissionQuality::High, FissionQuality::Highest]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, quality)| {
+                    let active = draft.quality_preset() == quality;
+                    segment_button(
+                        ("pref-quality", idx),
+                        quality.label(),
+                        active,
+                        true,
+                        th,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.draft.default_fission_quality = quality.cli_value().to_string();
+                            cx.notify();
+                        }),
+                    )
+                }),
+        );
+
+        let overlap_control = segment_track(th).children(
+            [OverlapPreset::Fast, OverlapPreset::Balanced, OverlapPreset::Draft]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, preset)| {
+                    let value = preset.cli_value().parse::<f64>().unwrap_or(0.25);
+                    let active = (draft.default_overlap - value).abs() < 1e-6;
+                    segment_button(
+                        ("pref-overlap", idx),
+                        preset.label(),
+                        active,
+                        true,
+                        th,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.draft.default_overlap = value;
+                            cx.notify();
+                        }),
+                    )
+                }),
+        );
+
+        let format_control = segment_track(th).children(
+            [OutputFormat::Wav, OutputFormat::Flac, OutputFormat::Mp3]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, format)| {
+                    let active = draft.format_preset() == format;
+                    segment_button(
+                        ("pref-format", idx),
+                        format.label(),
+                        active,
+                        true,
+                        th,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.draft.default_format = format.cli_value().to_string();
+                            cx.notify();
+                        }),
+                    )
+                }),
+        );
 
         let out_folder_label = draft
             .default_output_folder
@@ -2438,29 +3162,31 @@ impl DeFormerApp {
             .gap(px(6.))
             .child(
                 div()
-                    .w(px(176.))
+                    .w(px(190.))
+                    .min_w_0()
                     .truncate()
-                    .text_size(px(10.5))
-                    .font_family("Menlo")
+                    .text_size(px(12.))
                     .text_color(rgb(if draft.default_output_folder.is_some() {
-                        TEXT_PRIMARY
+                        th.text_primary
                     } else {
-                        TEXT_MUTED
+                        th.text_secondary
                     }))
                     .child(out_folder_label),
             )
-            .child(subtle_button(
+            .child(secondary_button(
                 ("pref-out-choose", 0),
                 "Choose…",
                 true,
+                th,
                 cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.choose_default_output_folder(window, cx);
                 }),
             ))
-            .child(subtle_button(
+            .child(secondary_button(
                 ("pref-out-reset", 1),
                 "Reset",
                 draft.default_output_folder.is_some(),
+                th,
                 cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.draft.default_output_folder = None;
                     cx.notify();
@@ -2471,309 +3197,353 @@ impl DeFormerApp {
             .flex()
             .flex_col()
             .items_end()
-            .gap(px(5.))
-            .child(
+            .gap(px(7.))
+            .child(toggle_switch(
+                ("pref-skip", 0),
+                draft.auto_skip_silent,
+                true,
+                th,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.draft.auto_skip_silent = !this.draft.auto_skip_silent;
+                    cx.notify();
+                }),
+            ))
+            .child(segment_track(th).children(
+                SILENCE_DB_CHOICES.into_iter().enumerate().map(|(idx, db)| {
+                    let active = (draft.silence_db - db).abs() < 0.01;
+                    segment_button(
+                        ("pref-silence", idx),
+                        format!("{db:.0} dBFS"),
+                        active,
+                        true,
+                        th,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.draft.silence_db = db;
+                            cx.notify();
+                        }),
+                    )
+                }),
+            ));
+
+        let repo_row = |label: &'static str,
+                        hint: &'static str,
+                        field: RepoField,
+                        value: String,
+                        default_value: &'static str,
+                        cx: &mut Context<Self>| {
+            let editing = self.editing_repo == Some(field);
+            let display = if value.is_empty() { " ".to_string() } else { value };
+            let field_id = match field {
+                RepoField::Fission => ("pref-hf-field", 0usize),
+                RepoField::Deformer => ("pref-hf-field", 1usize),
+            };
+            let reset_id = match field {
+                RepoField::Fission => ("pref-hf-reset", 0usize),
+                RepoField::Deformer => ("pref-hf-reset", 1usize),
+            };
+            let hint_text: SharedString = if editing {
+                "Type to edit · Press Return to finish".into()
+            } else {
+                hint.into()
+            };
+            form_block(
+                label,
+                Some(hint_text),
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(7.))
+                    .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(if draft.auto_skip_silent { ACCENT } else { TEXT_MUTED }))
-                            .child(if draft.auto_skip_silent { "On" } else { "Off" }),
+                            .id(field_id)
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .bg(rgb(th.inset_bg))
+                            .border_1()
+                            .border_color(if editing {
+                                rgba(th.accent)
+                            } else {
+                                rgba(th.card_border)
+                            })
+                            .text_size(px(12.))
+                            .text_color(rgb(th.text_primary))
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(rgba(th.accent_border)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.editing_repo = Some(field);
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            }))
+                            .child(format!(
+                                "{}{}",
+                                display,
+                                if editing { "▏" } else { "" }
+                            )),
                     )
-                    .child(toggle_switch(
-                        ("pref-skip", 0),
-                        draft.auto_skip_silent,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.draft.auto_skip_silent = !this.draft.auto_skip_silent;
+                    .child(secondary_button(
+                        reset_id,
+                        "Reset",
+                        true,
+                        th,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            match field {
+                                RepoField::Fission => {
+                                    this.draft.fission_hf_repo = default_value.to_string();
+                                }
+                                RepoField::Deformer => {
+                                    this.draft.mlx_hf_repo = default_value.to_string();
+                                }
+                            }
+                            this.editing_repo = None;
                             cx.notify();
                         }),
                     )),
+                th,
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(4.))
-                    .p(px(3.))
-                    .rounded(px(10.))
-                    .bg(rgb(BG_WELL))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .children(SILENCE_DB_CHOICES.into_iter().enumerate().map(|(idx, db)| {
-                        let active = (draft.silence_db - db).abs() < 0.01;
-                        segment_button(
-                            ("pref-silence", idx),
-                            active,
-                            format!("{db:.0} dBFS"),
-                            None,
-                            Some(80.),
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.draft.silence_db = db;
-                                cx.notify();
-                            }),
-                        )
-                    })),
-            );
-
-        let hf_repo_display = if draft.mlx_hf_repo.is_empty() {
-            " ".to_string()
-        } else {
-            draft.mlx_hf_repo.clone()
         };
-        let hf_control = div()
+
+        let cached_here = self
+            .cache_path
+            .as_deref()
+            .map(cached_model_count)
+            .unwrap_or(0);
+        let cache_path_label = self
+            .cache_path
+            .as_deref()
+            .map(pretty_path)
+            .unwrap_or_else(|| "~/.cache/deformer-stems/mlx".to_string());
+        let cache_control = div()
             .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(4.))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(txt(
+                format!(
+                    "{cached_here} of 5 models cached · {}",
+                    format_bytes(self.cache_bytes)
+                ),
+                12.,
+                FontWeight::NORMAL,
+                th.text_secondary,
+            ))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.))
-                    .child(
-                        div()
-                            .id(("pref-hf-field", 0usize))
-                            .w(px(238.))
-                            .px(px(9.))
-                            .py(px(6.))
-                            .rounded(px(8.))
-                            .bg(rgb(BG_WELL))
-                            .border_1()
-                            .border_color(rgb(if self.editing_hf_repo {
-                                ACCENT
-                            } else {
-                                BORDER_STRONG
-                            }))
-                            .font_family("Menlo")
-                            .text_size(px(10.))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .truncate()
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(rgb(0x4C6180)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.editing_hf_repo = true;
-                                window.focus(&this.focus_handle);
-                                cx.notify();
-                            }))
-                            .child(format!(
-                                "{}{}",
-                                hf_repo_display,
-                                if self.editing_hf_repo { "▏" } else { "" }
-                            )),
-                    )
-                    .child(subtle_button(
-                        ("pref-hf-reset", 0),
-                        "Reset",
+                    .child(secondary_button(
+                        ("pref-cache-open", 0),
+                        "Open Cache Folder",
                         true,
+                        th,
                         cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.draft.mlx_hf_repo = DEFAULT_MLX_HF_REPO.to_string();
-                            this.editing_hf_repo = false;
-                            cx.notify();
+                            this.open_cache_folder(cx);
+                        }),
+                    ))
+                    .child(secondary_button(
+                        ("pref-cache-clear", 1),
+                        "Clear Cache",
+                        self.cache_bytes > 0 || cached_here > 0,
+                        th,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.clear_model_cache(cx);
                         }),
                     )),
-            )
-            .child(
-                div()
-                    .text_size(px(9.))
-                    .text_color(rgb(if self.editing_hf_repo { ACCENT } else { TEXT_FAINT }))
-                    .child(if self.editing_hf_repo {
-                        "Type to edit · Enter to finish"
-                    } else {
-                        "Click field to edit · passed via --mlx-hf-repo / DEFORMER_MLX_HF_REPO"
-                    }),
             );
 
-        let cache_present = self
-            .cache_path
-            .as_ref()
-            .map(|path| path.exists())
-            .unwrap_or(false);
-        let cache_control = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .child(
-                div()
-                    .font_family("Menlo")
-                    .text_size(px(10.5))
-                    .text_color(rgb(if self.cache_bytes > 0 {
-                        TEXT_SECONDARY
-                    } else {
-                        TEXT_MUTED
-                    }))
-                    .child(format_bytes(self.cache_bytes)),
-            )
-            .child(subtle_button(
-                ("pref-cache-open", 0),
-                "Open Cache Folder",
-                true,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.open_cache_folder(cx);
-                }),
-            ))
-            .child(subtle_button(
-                ("pref-cache-clear", 1),
-                "Clear Cache",
-                cache_present || self.cache_bytes > 0,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.clear_model_cache(cx);
-                }),
-            ));
-
-        let mut panel = div()
-            .w(px(612.))
+        let mut body_content = div()
+            .flex_shrink_0()
+            .px(px(22.))
+            .py(px(14.))
             .flex()
             .flex_col()
-            .bg(rgb(0x121821))
+            .gap(px(14.));
+
+        match self.settings_tab {
+            SettingsTab::General => {
+                body_content = body_content
+                    .child(
+                        grouped_card(th).child(form_row(
+                            "Appearance",
+                            Some("Follow macOS or force Light / Dark".into()),
+                            appearance_control,
+                            th,
+                        )),
+                    )
+                    .child(
+                        grouped_card(th)
+                            .child(form_block(
+                                "Default Model",
+                                Some("Used when StemLab opens".into()),
+                                model_control,
+                                th,
+                            ))
+                            .child(hairline(th))
+                            .child(form_row(
+                                "Stem Fission Quality",
+                                Some("Default for Stem Fission models".into()),
+                                quality_control,
+                                th,
+                            ))
+                            .child(hairline(th))
+                            .child(form_row(
+                                "DeFormer Overlap",
+                                Some("Window overlap — lower is faster".into()),
+                                overlap_control,
+                                th,
+                            ))
+                            .child(hairline(th))
+                            .child(form_row(
+                                "Default Format",
+                                Some("Output file encoding".into()),
+                                format_control,
+                                th,
+                            ))
+                            .child(hairline(th))
+                            .child(form_row(
+                                "Default Output Folder",
+                                Some("Blank = next to the input file".into()),
+                                out_folder_control,
+                                th,
+                            ))
+                            .child(hairline(th))
+                            .child(form_row(
+                                "Skip Silent Stems",
+                                Some("Skip stems below the chosen RMS threshold".into()),
+                                silence_control,
+                                th,
+                            )),
+                    );
+            }
+            SettingsTab::ModelsCache => {
+                body_content = body_content
+                    .child(
+                        grouped_card(th)
+                            .child(repo_row(
+                                "Stem Fission MLX Repo",
+                                "Hugging Face repo for Stem Fission MLX weights",
+                                RepoField::Fission,
+                                draft.fission_hf_repo.clone(),
+                                DEFAULT_FISSION_MLX_HF_REPO,
+                                cx,
+                            ))
+                            .child(hairline(th))
+                            .child(repo_row(
+                                "DeFormer MLX Repo",
+                                "Hugging Face repo for DeFormer MLX weights",
+                                RepoField::Deformer,
+                                draft.mlx_hf_repo.clone(),
+                                DEFAULT_MLX_HF_REPO,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        grouped_card(th).child(form_block(
+                            "Model Cache",
+                            Some(format!("Stored in {cache_path_label}").into()),
+                            cache_control,
+                            th,
+                        )),
+                    );
+            }
+        }
+
+        let mut panel = div()
+            .w(px(656.))
+            .max_h(px(596.))
+            .flex()
+            .flex_col()
+            .bg(rgb(th.sheet_bg))
             .border_1()
-            .border_color(rgb(0x334155))
-            .rounded(px(16.))
+            .border_color(rgba(th.sheet_border))
+            .rounded(px(12.))
+            .shadow_xl()
             .overflow_hidden()
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.))
-                    .px(px(20.))
-                    .py(px(14.))
-                    .bg(rgb(0x151D28))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(15.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("Preferences"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(format!(
-                                        "Active defaults · persisted in {}",
-                                        pretty_path(&preferences_file_path())
-                                    )),
-                            ),
-                    )
-                    .child(subtle_button(
-                        ("pref-close", 0),
-                        "Close",
-                        true,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.close_modal(cx);
-                        }),
-                    )),
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(22.))
+                    .pt(px(16.))
+                    .pb(px(12.))
+                    .child(txt("Settings", 18., FontWeight::SEMIBOLD, th.text_primary))
+                    .child(tabs_control),
             )
+            .child(hairline(th))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(9.))
-                    .px(px(18.))
-                    .py(px(12.))
-                    .child(setting_row(
-                        "Default Model",
-                        "DeFormer-S (Fast) or DeFormer-M (High Quality)",
-                        model_control,
-                    ))
-                    .child(divider())
-                    .child(setting_row(
-                        "Default Overlap",
-                        "Window overlap — lower is faster",
-                        overlap_control,
-                    ))
-                    .child(divider())
-                    .child(setting_row(
-                        "Default Format",
-                        "Output file encoding",
-                        format_control,
-                    ))
-                    .child(divider())
-                    .child(setting_row(
-                        "Default Output Folder",
-                        "Fixed directory · blank = next to input file",
-                        out_folder_control,
-                    ))
-                    .child(divider())
-                    .child(setting_row(
-                        "Auto-Skip Silent Stems",
-                        "Skip stems below the chosen RMS threshold",
-                        silence_control,
-                    ))
-                    .child(divider())
-                    .child(setting_row(
-                        "Hugging Face MLX Repo",
-                        "Pre-converted fp16 MLX weights source",
-                        hf_control,
-                    ))
-                    .child(divider())
-                    .child(setting_row(
-                        "Model Cache",
-                        "~/.cache/deformer-stems/mlx/",
-                        cache_control,
-                    )),
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings_scroll)
+                            .child(body_content),
+                    )
+                    .when_some(render_scrollbar(&self.settings_scroll, th), |el, bar| {
+                        el.child(bar)
+                    }),
             );
 
         if let Some(err) = &self.prefs_error {
             panel = panel.child(
                 div()
-                    .mx(px(18.))
+                    .mx(px(22.))
                     .mb(px(8.))
-                    .px(px(10.))
-                    .py(px(7.))
+                    .px(px(11.))
+                    .py(px(8.))
                     .rounded(px(8.))
-                    .bg(rgb(DANGER_BG))
+                    .bg(rgba(th.danger_tint))
                     .border_1()
-                    .border_color(rgb(DANGER_BORDER))
-                    .text_size(px(10.5))
-                    .text_color(rgb(DANGER_TEXT))
+                    .border_color(rgba(th.danger_border))
+                    .text_size(px(11.5))
+                    .text_color(rgb(th.danger))
                     .child(err.clone()),
             );
         }
 
-        panel.child(
+        panel.child(hairline(th)).child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
-                .px(px(18.))
+                .px(px(22.))
                 .py(px(12.))
-                .border_t_1()
-                .border_color(rgb(BORDER))
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(9.5))
-                        .text_color(rgb(TEXT_FAINT))
-                        .child("Saving applies these defaults immediately and keeps them across restarts."),
+                        .text_size(px(11.))
+                        .text_color(rgb(th.text_tertiary))
+                        .child("Saving applies these defaults immediately."),
                 )
-                .child(subtle_button(
+                .child(secondary_button(
                     ("pref-cancel", 0),
                     "Cancel",
                     true,
+                    th,
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.close_modal(cx);
                     }),
                 ))
                 .child(primary_button(
                     ("pref-save", 1),
-                    "Save Preferences",
+                    "Save",
+                    true,
+                    th,
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.save_prefs_draft(cx);
                     }),
@@ -2781,45 +3551,98 @@ impl DeFormerApp {
         )
     }
 
-    fn render_input_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.is_busy();
+    // -- Audio Input & Output --------------------------------------------
+
+    fn render_io_card(&self, th: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let locked = self.is_locked();
+        let has_custom = self.custom_out_dir.is_some();
+        let has_default_folder = self.prefs.default_output_folder.is_some();
+        let output_display = if let Some(dir) = self.effective_out_dir_from_state() {
+            pretty_path(&dir)
+        } else if let Some(custom) = &self.custom_out_dir {
+            pretty_path(custom)
+        } else if let Some(folder) = &self.prefs.default_output_folder {
+            pretty_path(&expand_tilde(folder))
+        } else {
+            "Same folder as input".to_string()
+        };
+        let is_custom_output = has_custom || has_default_folder;
+
+        let output_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .px(px(16.))
+            .py(px(10.))
+            .child(txt(
+                "Output Folder",
+                13.,
+                FontWeight::MEDIUM,
+                th.text_primary,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(if is_custom_output {
+                        th.text_secondary
+                    } else {
+                        th.text_tertiary
+                    }))
+                    .child(output_display),
+            )
+            .when(has_custom, |el| {
+                el.child(secondary_button(
+                    ("reset-out", 0),
+                    "Reset",
+                    !locked,
+                    th,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.reset_output_dir(cx);
+                    }),
+                ))
+            })
+            .child(secondary_button(
+                ("choose-output", 1),
+                "Choose…",
+                !locked,
+                th,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.choose_output_dir(window, cx);
+                }),
+            ));
+
         if let Some(input) = self.input_path.clone() {
             let file_name = input
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| input.display().to_string());
-            let ext = input
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_uppercase())
-                .unwrap_or_default();
-            let out_dir = self
-                .effective_out_dir()
-                .unwrap_or_else(|| default_output_dir(&input));
-            let has_custom = self.custom_out_dir.is_some();
-            let is_custom = has_custom || self.prefs.default_output_folder.is_some();
-
-            card()
-                .p(px(14.))
-                .gap(px(11.))
+            let parent = input
+                .parent()
+                .map(pretty_path)
+                .unwrap_or_else(|| ".".to_string());
+            grouped_card(th)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(12.))
+                        .px(px(16.))
+                        .py(px(14.))
                         .child(
                             div()
                                 .size(px(40.))
                                 .flex_shrink_0()
-                                .rounded(px(10.))
-                                .bg(rgb(0x18212D))
-                                .border_1()
-                                .border_color(rgb(0x263345))
+                                .rounded(px(8.))
+                                .bg(rgba(th.accent_tint))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(waveform_icon(20., 20., ACCENT)),
+                                .child(waveform_mark(20., 18., th.accent)),
                         )
                         .child(
                             div()
@@ -2828,226 +3651,214 @@ impl DeFormerApp {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
+                                .child(txt(
+                                    file_name,
+                                    13.5,
+                                    FontWeight::SEMIBOLD,
+                                    th.text_primary,
+                                ))
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .text_size(px(13.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(TEXT_PRIMARY))
-                                                .truncate()
-                                                .child(file_name),
-                                        )
-                                        .when(!ext.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(5.))
-                                                    .py(px(1.))
-                                                    .rounded(px(4.))
-                                                    .bg(rgb(0x1A2330))
-                                                    .border_1()
-                                                    .border_color(rgb(0x283446))
-                                                    .text_size(px(8.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(TEXT_SECONDARY))
-                                                    .child(ext),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(th.text_secondary))
                                         .truncate()
-                                        .child(pretty_path(input.parent().unwrap_or_else(|| Path::new(".")))),
+                                        .child(parent),
                                 ),
                         )
-                        .child(subtle_button(
+                        .child(secondary_button(
                             ("change-file", 0),
-                            "Change File",
-                            !busy,
+                            "Change…",
+                            !locked,
+                            th,
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.choose_input(window, cx);
                             }),
                         )),
                 )
-                .child(divider())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .w(px(46.))
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("OUTPUT"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.))
-                                .child(
-                                    div()
-                                        .size(px(6.))
-                                        .flex_shrink_0()
-                                        .rounded(px(2.))
-                                        .bg(rgb(if is_custom { ACCENT } else { 0x4A5A70 })),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(TEXT_SECONDARY))
-                                        .truncate()
-                                        .child(pretty_path(&out_dir)),
-                                )
-                                .when(has_custom, |el| {
-                                    el.child(
-                                        div()
-                                            .id(("reset-out", 0usize))
-                                            .flex_shrink_0()
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .rounded(px(5.))
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .cursor_pointer()
-                                            .hover(|s| s.text_color(rgb(TEXT_PRIMARY)).bg(rgb(BG_BUTTON)))
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.reset_output_dir(cx);
-                                            }))
-                                            .child("Use default"),
-                                    )
-                                }),
-                        )
-                        .child(subtle_button(
-                            ("choose-output", 1),
-                            "Choose Folder",
-                            !busy,
-                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.choose_output_dir(window, cx);
-                            }),
-                        )),
-                )
-                .when_some(parent_hint(&input), |el, hint| {
-                    el.child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(TEXT_FAINT))
-                            .child(hint),
-                    )
-                })
+                .child(hairline(th))
+                .child(output_row)
                 .into_any_element()
         } else {
-            let base = card()
+            let drop_zone = div()
                 .id("input-drop-zone")
-                .border_dashed()
-                .border_color(rgb(0x2A3646))
-                .bg(rgb(0x0D1218));
-            base.py(px(22.))
-                .px(px(18.))
+                .m(px(8.))
+                .flex()
+                .flex_col()
                 .items_center()
+                .justify_center()
                 .gap(px(7.))
-                .when(!busy, |el| {
+                .py(px(26.))
+                .px(px(18.))
+                .rounded(px(8.))
+                .border_1()
+                .border_dashed()
+                .border_color(if locked {
+                    rgba(th.card_border)
+                } else {
+                    rgba(th.accent_border)
+                })
+                .bg(rgb(th.inset_bg))
+                .when(!locked, |el| {
                     el.cursor_pointer()
-                        .hover(|s| {
-                            s.bg(rgb(0x121A24))
-                                .border_color(rgb(0x4C6180))
-                        })
+                        .hover(|s| s.bg(rgb(th.button_hover)))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.choose_input(window, cx);
                         }))
                 })
                 .child(
                     div()
-                        .size(px(42.))
-                        .rounded(px(12.))
-                        .bg(rgb(0x172030))
-                        .border_1()
-                        .border_color(rgb(0x283548))
+                        .size(px(38.))
+                        .rounded(px(9.))
+                        .bg(rgba(th.accent_tint))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(waveform_icon(22., 18., ACCENT)),
+                        .child(waveform_mark(20., 17., th.accent)),
                 )
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .child("Drop an audio track here"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(format!(
-                            "or click to browse · {}",
-                            format_audio_extensions()
-                        )),
-                )
+                .child(txt(
+                    "Drop an audio file here, or Choose File…",
+                    13.,
+                    FontWeight::MEDIUM,
+                    th.text_primary,
+                ))
+                .child(txt(
+                    format_audio_extensions(),
+                    11.,
+                    FontWeight::NORMAL,
+                    th.text_tertiary,
+                ));
+            grouped_card(th)
+                .child(drop_zone)
+                .child(hairline(th))
+                .child(output_row)
                 .into_any_element()
         }
     }
 
-    fn render_settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.is_busy();
-        let selected_count = self.selected.iter().filter(|s| **s).count();
+    fn effective_out_dir_from_state(&self) -> Option<PathBuf> {
+        self.effective_out_dir()
+    }
 
-        let model_control = div()
+    // -- Options ----------------------------------------------------------
+
+    fn render_options_card(&self, th: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let locked = self.is_locked();
+        let model = self.model;
+
+        let format_control = segment_track(th).children(
+            [OutputFormat::Wav, OutputFormat::Flac, OutputFormat::Mp3]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, format)| {
+                    let active = self.format == format;
+                    segment_button(
+                        ("format", idx),
+                        format.label(),
+                        active,
+                        !locked,
+                        th,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if !this.is_locked() {
+                                this.format = format;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }),
+        );
+
+        let skip_control = div()
             .flex()
             .flex_row()
-            .gap(px(4.))
-            .p(px(3.))
-            .rounded(px(11.))
-            .bg(rgb(BG_WELL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .children([ModelPreset::Fast, ModelPreset::HighQuality].into_iter().map(|preset| {
-                let active = self.model == preset;
-                let idx = if preset == ModelPreset::Fast { 0 } else { 1 };
-                segment_button(
-                    ("model", idx),
-                    active,
-                    preset.label(),
-                    Some(preset.detail()),
-                    Some(146.),
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if !this.is_busy() {
-                            this.model = preset;
-                            this.error_message = None;
-                            cx.notify();
-                        }
+            .items_center()
+            .gap(px(8.))
+            .child(mono_txt(
+                format!("{:.0} dBFS", self.silence_db),
+                11.,
+                FontWeight::NORMAL,
+                th.text_secondary,
+            ))
+            .child(toggle_switch(
+                ("skip-silent", 0),
+                self.skip_silent,
+                !locked,
+                th,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if !this.is_locked() {
+                        this.skip_silent = !this.skip_silent;
+                        cx.notify();
+                    }
+                }),
+            ));
+
+        let mut card = grouped_card(th);
+
+        if model.is_fission() {
+            let quality_control = segment_track(th).children(
+                [FissionQuality::Medium, FissionQuality::High, FissionQuality::Highest]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, quality)| {
+                        let active = self.quality == quality;
+                        segment_button(
+                            ("quality", idx),
+                            quality.label(),
+                            active,
+                            !locked,
+                            th,
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if !this.is_locked() {
+                                    this.quality = quality;
+                                    cx.notify();
+                                }
+                            }),
+                        )
                     }),
-                )
-            }));
-
-        let overlap_control = div()
-            .flex()
-            .flex_row()
-            .gap(px(4.))
-            .p(px(3.))
-            .rounded(px(11.))
-            .bg(rgb(BG_WELL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .children(
+            );
+            card = card
+                .child(form_row(
+                    "Quality",
+                    Some("Inference quality for Stem Fission".into()),
+                    quality_control,
+                    th,
+                ))
+                .child(hairline(th))
+                .child(form_row(
+                    "Format",
+                    Some("Output file encoding".into()),
+                    format_control,
+                    th,
+                ))
+                .child(hairline(th))
+                .child(self.render_stems_block(th, cx, locked))
+                .when(model == ModelId::FissionDereverb, |el| {
+                    el.child(hairline(th)).child(form_row(
+                        "Save Convolution IR",
+                        Some("Extract deconvolved ir.wav for DAW convolution reverb".into()),
+                        toggle_switch(
+                            ("save-ir", 0),
+                            self.save_ir,
+                            !locked,
+                            th,
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if !this.is_locked() {
+                                    this.save_ir = !this.save_ir;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                        th,
+                    ))
+                })
+                .child(hairline(th))
+                .child(form_row(
+                    "Skip silent stems",
+                    Some("Skip silent stems below threshold".into()),
+                    skip_control,
+                    th,
+                ));
+        } else {
+            let overlap_control = segment_track(th).children(
                 [OverlapPreset::Fast, OverlapPreset::Balanced, OverlapPreset::Draft]
                     .into_iter()
                     .enumerate()
@@ -3055,12 +3866,12 @@ impl DeFormerApp {
                         let active = self.overlap == preset;
                         segment_button(
                             ("overlap", idx),
-                            active,
                             preset.label(),
-                            Some(preset.detail()),
-                            Some(98.),
+                            active,
+                            !locked,
+                            th,
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if !this.is_busy() {
+                                if !this.is_locked() {
                                     this.overlap = preset;
                                     cx.notify();
                                 }
@@ -3068,531 +3879,221 @@ impl DeFormerApp {
                         )
                     }),
             );
+            card = card
+                .child(form_row(
+                    "Overlap",
+                    Some("Window overlap — lower is faster".into()),
+                    overlap_control,
+                    th,
+                ))
+                .child(hairline(th))
+                .child(form_row(
+                    "Format",
+                    Some("Output file encoding".into()),
+                    format_control,
+                    th,
+                ))
+                .child(hairline(th))
+                .child(self.render_stems_block(th, cx, locked))
+                .child(hairline(th))
+                .child(form_row(
+                    "Skip silent stems",
+                    Some("Skip silent stems below threshold".into()),
+                    skip_control,
+                    th,
+                ));
+        }
+        card
+    }
 
-        let format_control = div()
+    fn render_stems_block(
+        &self,
+        th: &Theme,
+        cx: &mut Context<Self>,
+        locked: bool,
+    ) -> impl IntoElement {
+        let model = self.model;
+        let available: &[StemSpec] = model.available_stems();
+        let selected_count = self.selected_stems_for(model).len();
+        let total = available.len();
+
+        let mut header = div()
             .flex()
             .flex_row()
-            .gap(px(4.))
-            .p(px(3.))
-            .rounded(px(11.))
-            .bg(rgb(BG_WELL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .children(
-                [OutputFormat::Wav, OutputFormat::Flac, OutputFormat::Mp3]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, format)| {
-                        let active = self.format == format;
-                        segment_button(
-                            ("format", idx),
+            .items_center()
+            .gap(px(8.))
+            .child(txt("Stems", 13., FontWeight::MEDIUM, th.text_primary))
+            .child(txt(
+                format!("{selected_count} of {total} selected"),
+                11.,
+                FontWeight::NORMAL,
+                th.text_secondary,
+            ))
+            .child(div().flex_1());
+        if model.is_deformer() {
+            header = header
+                .child(secondary_button(
+                    ("preset-all", 0),
+                    "All",
+                    !locked,
+                    th,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if !this.is_locked() {
+                            let model = this.model;
+                            this.select_all_stems(model);
+                            this.error_message = None;
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(secondary_button(
+                    ("preset-core4", 1),
+                    "Core 4",
+                    !locked,
+                    th,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if !this.is_locked() {
+                            let model = this.model;
+                            this.select_core_stems(model);
+                            this.error_message = None;
+                            cx.notify();
+                        }
+                    }),
+                ));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(16.))
+            .py(px(11.))
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(available.iter().enumerate().map(|(idx, spec)| {
+                        let active = self.is_stem_selected(model, spec.cli_name);
+                        let cli_name = spec.cli_name;
+                        stem_pill(
+                            ("stem", model.index() * 32 + idx),
+                            spec.label,
                             active,
-                            format.label(),
-                            None,
-                            Some(62.),
+                            !locked,
+                            th,
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if !this.is_busy() {
-                                    this.format = format;
+                                if !this.is_locked() {
+                                    let current = this.model;
+                                    this.toggle_stem(current, cli_name);
+                                    this.error_message = None;
                                     cx.notify();
                                 }
                             }),
                         )
-                    }),
-            );
-
-        let silent_control = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(9.))
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if self.skip_silent { ACCENT } else { TEXT_MUTED }))
-                    .child(format!("skip < {:.0} dBFS", self.silence_db)),
+                    })),
             )
-            .child(toggle_switch(
-                ("skip-silent", 0),
-                self.skip_silent,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if !this.is_busy() {
-                        this.skip_silent = !this.skip_silent;
-                        cx.notify();
+            .when(selected_count == 0, |el| {
+                el.child(txt(
+                    "Select at least one stem to enable Separate.",
+                    11.,
+                    FontWeight::NORMAL,
+                    th.danger,
+                ))
+            })
+    }
+
+    // -- Progress & download cards ---------------------------------------
+
+    fn render_download_card(&self, th: &Theme) -> impl IntoElement {
+        let (message, fraction, pct, bytes, file) = match &self.download_state {
+            Some(state) => (
+                state.message.clone(),
+                state.overall_fraction(),
+                state.percent_label(),
+                state.bytes_label(),
+                match (&state.filename, state.file_count) {
+                    (Some(name), count) if count > 0 => {
+                        format!("{} · File {} of {}", name, state.file_index, count)
                     }
-                }),
-            ));
-
-        let stem_specs: Vec<(usize, StemSpec)> = STEM_SPECS
-            .iter()
-            .copied()
-            .enumerate()
-            .collect();
-
-        card()
-            .p(px(14.))
-            .gap(px(12.))
-            .child(setting_row("Model", "Apple MLX fp16 checkpoint", model_control))
-            .child(divider())
-            .child(setting_row(
-                "Overlap",
-                "Window overlap — lower is faster",
-                overlap_control,
-            ))
-            .child(divider())
-            .child(setting_row("Format", "Output file encoding", format_control))
-            .child(divider())
-            .child(setting_row(
-                "Silent stems",
-                "Auto-skip nearly silent stems",
-                silent_control,
-            ))
-            .child(divider())
+                    (Some(name), _) => name.clone(),
+                    _ => "Preparing download…".to_string(),
+                },
+            ),
+            None => (
+                "Preparing download…".to_string(),
+                0.0,
+                "0%".to_string(),
+                "0 B downloaded".to_string(),
+                String::new(),
+            ),
+        };
+        grouped_card(th)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(9.))
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(12.))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("Stems"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(format!("{selected_count} of {STEM_COUNT} selected")),
-                            )
-                            .child(div().flex_1())
-                            .child(subtle_button(
-                                ("preset-all", 0),
-                                "All",
-                                !busy,
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    if !this.is_busy() {
-                                        this.selected = [true; STEM_COUNT];
-                                        cx.notify();
-                                    }
-                                }),
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(txt(
+                                message,
+                                13.,
+                                FontWeight::MEDIUM,
+                                th.text_primary,
                             ))
-                            .child(subtle_button(
-                                ("preset-core4", 1),
-                                "Core 4",
-                                !busy,
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    if !this.is_busy() {
-                                        this.selected = [false; STEM_COUNT];
-                                        for (i, spec) in STEM_SPECS.iter().enumerate() {
-                                            this.selected[i] = spec.core;
-                                        }
-                                        cx.notify();
-                                    }
-                                }),
-                            )),
+                            .child(mono_txt(pct, 11.5, FontWeight::SEMIBOLD, th.accent)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgb(th.track_bg))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(rgb(th.accent))
+                                    .w(relative(fraction.max(0.015))),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
-                            .gap(px(7.))
-                            .children(stem_specs.into_iter().map(|(index, spec)| {
-                                let active = self.selected[index];
-                                let enabled = !busy;
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(mono_txt(bytes, 10.5, FontWeight::NORMAL, th.text_secondary))
+                            .child(
                                 div()
-                                    .id(("stem", index))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .px(px(10.))
-                                    .py(px(6.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .when(active, |el| {
-                                        el.bg(rgb(0x1A2637)).border_color(rgb(0x384B64))
-                                    })
-                                    .when(!active, |el| {
-                                        el.bg(rgb(BG_WELL)).border_color(rgb(0x1A222D))
-                                    })
-                                    .when(enabled, |el| {
-                                        el.cursor_pointer().hover(|s| {
-                                            s.border_color(rgb(0x4A6285)).bg(rgb(0x1D2A3C))
-                                        })
-                                    })
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        if !this.is_busy() {
-                                            this.selected[index] = !this.selected[index];
-                                            this.error_message = None;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(7.))
-                                            .rounded_full()
-                                            .bg(rgb(if active { spec.color } else { 0x3A4759 })),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(if active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(rgb(if active {
-                                                TEXT_PRIMARY
-                                            } else {
-                                                TEXT_MUTED
-                                            }))
-                                            .child(spec.label),
-                                    )
-                            })),
-                    )
-                    .when(selected_count == 0, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(rgb(DANGER))
-                                .child("Select at least one stem to enable Separate."),
-                        )
-                    }),
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(th.text_secondary))
+                                    .truncate()
+                                    .child(file),
+                            ),
+                    ),
             )
     }
 
-    fn render_action_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.is_busy();
-        let input_ready = self.input_path.is_some();
-        let any_stems = self.selected.iter().any(|s| *s);
-        let can_separate = !busy
-            && input_ready
-            && any_stems
-            && self.root_path.is_some()
-            && self.uv_path.is_some();
-        let can_cancel = busy;
-        let cancelling = self.phase == RunPhase::Cancelling;
-
-        let separate_button = div()
-            .id("separate-button")
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(8.))
-            .h(px(42.))
-            .px(px(22.))
-            .rounded(px(11.))
-            .bg(rgb(if can_separate { ACCENT } else { 0x1F2733 }))
-            .border_1()
-            .border_color(rgb(if can_separate { ACCENT } else { 0x2B3544 }))
-            .when(can_separate, |el| {
-                el.cursor_pointer()
-                    .hover(|s| s.bg(rgb(ACCENT_HOVER)))
-                    .active(|s| s.bg(rgb(ACCENT_ACTIVE)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.start_run(cx);
-                    }))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .w(px(2.5))
-                            .h(px(7.))
-                            .rounded(px(2.))
-                            .bg(rgb(if can_separate { ACCENT_TEXT } else { TEXT_FAINT })),
-                    )
-                    .child(
-                        div()
-                            .w(px(2.5))
-                            .h(px(13.))
-                            .rounded(px(2.))
-                            .bg(rgb(if can_separate { ACCENT_TEXT } else { TEXT_FAINT })),
-                    )
-                    .child(
-                        div()
-                            .w(px(2.5))
-                            .h(px(9.))
-                            .rounded(px(2.))
-                            .bg(rgb(if can_separate { ACCENT_TEXT } else { TEXT_FAINT })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(if can_separate { ACCENT_TEXT } else { TEXT_FAINT }))
-                    .child(if busy { "Separating…" } else { "Separate" }),
-            );
-
-        let cancel_button = div()
-            .id("cancel-button")
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .h(px(42.))
-            .px(px(17.))
-            .rounded(px(11.))
-            .border_1()
-            .when(can_cancel, |el| {
-                el.bg(rgb(DANGER_BG))
-                    .border_color(rgb(DANGER_BORDER))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x3A1E29)).border_color(rgb(0x7E3A4B)))
-                    .active(|s| s.bg(rgb(0x211219)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.cancel_run(cx);
-                    }))
-            })
-            .when(!can_cancel, |el| {
-                el.bg(rgb(0x121720)).border_color(rgb(0x1D2632))
-            })
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if can_cancel { 0xFFA3B3 } else { TEXT_FAINT }))
-                    .child(if cancelling { "Force Stop" } else { "Cancel" }),
-            );
-
-        let status_right = match self.phase {
-            RunPhase::Running | RunPhase::Cancelling => {
-                let secs = self
-                    .start_instant
-                    .map(|i| i.elapsed().as_secs_f64())
-                    .unwrap_or(0.0);
-                format!("Elapsed {}", format_clock(secs))
-            }
-            RunPhase::Completed => self
-                .done_summary
-                .as_ref()
-                .map(|s| format!("Finished in {:.1}s", s.elapsed_s))
-                .unwrap_or_else(|| "Finished".to_string()),
-            RunPhase::Failed => "See error below".to_string(),
-            RunPhase::Cancelled => "Process stopped".to_string(),
-            RunPhase::Idle => "Local · no audio leaves your Mac".to_string(),
+    fn render_progress_card(&self, th: &Theme) -> impl IntoElement {
+        let fraction = match self.phase {
+            RunPhase::Completed => 1.0,
+            RunPhase::Cancelled => 0.0,
+            _ => staged_fraction(&self.stage, self.window, self.total_windows),
         };
-
-        let pending_prompt = self.pending_download_model.map(|pending| {
-            let prompt = format!(
-                "{} ({}) is not downloaded yet. Download from {} and separate?",
-                pending.label(),
-                model_download_size_label(pending.cli_value()),
-                self.mlx_hf_repo
-            );
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(9.))
-                .px(px(12.))
-                .py(px(10.))
-                .rounded(px(10.))
-                .bg(rgb(0x1B160C))
-                .border_1()
-                .border_color(rgb(0x4B3B1C))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ACCENT))
-                        .child(prompt),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(7.))
-                        .child(subtle_button(
-                            ("pending-cancel", 0),
-                            "Cancel",
-                            !busy,
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.cancel_pending_download(cx);
-                            }),
-                        ))
-                        .child(primary_button(
-                            ("pending-download-separate", 1),
-                            "Download & Separate",
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.confirm_download_and_separate(cx);
-                            }),
-                        )),
-                )
-                .into_any_element()
-        });
-
-        card()
-            .p(px(12.))
-            .gap(px(10.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(separate_button)
-                    .child(cancel_button)
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(status_right),
-                    ),
-            )
-            .child(self.render_progress_block())
-            .when_some(pending_prompt, |el, prompt| el.child(prompt))
-            .when_some(self.error_message.clone(), |el, message| {
-                el.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap(px(9.))
-                        .px(px(12.))
-                        .py(px(9.))
-                        .rounded(px(10.))
-                        .bg(rgb(DANGER_BG))
-                        .border_1()
-                        .border_color(rgb(DANGER_BORDER))
-                        .child(
-                            div()
-                                .mt(px(4.))
-                                .size(px(6.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(rgb(DANGER)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.5))
-                                .text_color(rgb(DANGER_TEXT))
-                                .child(message),
-                        ),
-                )
-            })
-    }
-
-    fn render_progress_block(&self) -> impl IntoElement {
-        let (title, fraction, window_chip, eta_text, caption, fill_color) = match self.phase {
-            RunPhase::Idle => (
-                "Ready".to_string(),
-                0.0_f32,
-                "No active job".to_string(),
-                "ETA —".to_string(),
-                self.stage_message.clone(),
-                ACCENT,
-            ),
-            RunPhase::Running => {
-                let fraction = staged_fraction(&self.stage, self.window, self.total_windows);
-                let window_chip = if self.total_windows > 0 {
-                    format!("Window {} / {}", self.window, self.total_windows)
-                } else {
-                    "Preparing engine…".to_string()
-                };
-                let eta = match compute_eta(
-                    self.progress_elapsed_s,
-                    self.window,
-                    self.total_windows,
-                ) {
-                    Some(v) => format!("ETA {}", format_clock(v)),
-                    None => "ETA —".to_string(),
-                };
-                (
-                    stage_label(&self.stage, self.phase),
-                    fraction,
-                    window_chip,
-                    eta,
-                    self.stage_message.clone(),
-                    ACCENT,
-                )
-            }
-            RunPhase::Cancelling => {
-                let fraction = staged_fraction(&self.stage, self.window, self.total_windows);
-                let window_chip = if self.total_windows > 0 {
-                    format!("Window {} / {}", self.window, self.total_windows)
-                } else {
-                    "Stopping…".to_string()
-                };
-                (
-                    "Cancelling".to_string(),
-                    fraction,
-                    window_chip,
-                    "ETA —".to_string(),
-                    self.stage_message.clone(),
-                    DANGER,
-                )
-            }
-            RunPhase::Completed => {
-                let summary = self.done_summary.clone();
-                let caption = match &summary {
-                    Some(s) => format!(
-                        "{} stems written · {} silent skipped · {:.1}s",
-                        s.written, s.skipped, s.elapsed_s
-                    ),
-                    None => "Stems written to the output folder.".to_string(),
-                };
-                let chip = match &summary {
-                    Some(s) => format!("{} written · {} skipped", s.written, s.skipped),
-                    None => "Complete".to_string(),
-                };
-                (
-                    "Separation complete".to_string(),
-                    1.0,
-                    chip,
-                    "ETA 0:00".to_string(),
-                    caption,
-                    SUCCESS,
-                )
-            }
-            RunPhase::Failed => {
-                let fraction = staged_fraction(&self.stage, self.window, self.total_windows);
-                let chip = if self.total_windows > 0 {
-                    format!("Window {} / {}", self.window, self.total_windows)
-                } else {
-                    "Stopped".to_string()
-                };
-                (
-                    "Separation failed".to_string(),
-                    fraction,
-                    chip,
-                    "ETA —".to_string(),
-                    self.stage_message.clone(),
-                    DANGER,
-                )
-            }
-            RunPhase::Cancelled => (
-                "Cancelled".to_string(),
-                0.0_f32,
-                "Process stopped".to_string(),
-                "ETA —".to_string(),
-                "The MLX process was terminated.".to_string(),
-                TEXT_MUTED,
-            ),
-        };
-
-        let is_active = self.is_busy();
+        let pct = (fraction * 100.0).round().clamp(0.0, 100.0) as u32;
         let elapsed_secs = match self.phase {
             RunPhase::Running | RunPhase::Cancelling => self
                 .start_instant
@@ -3608,130 +4109,131 @@ impl DeFormerApp {
                 .map(|i| i.elapsed().as_secs_f64())
                 .unwrap_or(0.0),
         };
-        let pct = (fraction * 100.0).round().clamp(0.0, 100.0) as u32;
-        let display_fraction = if is_active {
-            fraction.max(0.015)
-        } else {
-            fraction
-        };
-        let title_color = match self.phase {
-            RunPhase::Failed => DANGER,
-            RunPhase::Completed => SUCCESS,
-            RunPhase::Running | RunPhase::Cancelling => TEXT_PRIMARY,
-            _ => TEXT_SECONDARY,
+
+        let (status_line, caption, fill_color) = match self.phase {
+            RunPhase::Running => {
+                let title = stage_title(&self.stage, self.phase);
+                let eta = compute_eta(self.progress_elapsed_s, self.window, self.total_windows);
+                let status = if self.total_windows > 0 {
+                    let eta_text = eta
+                        .map(format_eta_remaining)
+                        .unwrap_or_else(|| "estimating time".to_string());
+                    format!(
+                        "{} · Chunk {} of {} · {}% · {}",
+                        title, self.window, self.total_windows, pct, eta_text
+                    )
+                } else {
+                    format!("{} · {}%", title, pct)
+                };
+                (status, self.stage_message.clone(), th.accent)
+            }
+            RunPhase::Cancelling => (
+                format!("Cancelling · {}%", pct),
+                self.stage_message.clone(),
+                th.danger,
+            ),
+            RunPhase::Completed => {
+                let status = match &self.done_summary {
+                    Some(s) => format!(
+                        "Separation complete · {} stems written · {} skipped · {:.1}s",
+                        s.written, s.skipped, s.elapsed_s
+                    ),
+                    None => "Separation complete".to_string(),
+                };
+                (
+                    status,
+                    "Stems are ready in the output folder.".to_string(),
+                    th.success,
+                )
+            }
+            RunPhase::Failed => (
+                "Separation failed".to_string(),
+                self.stage_message.clone(),
+                th.danger,
+            ),
+            RunPhase::Cancelled => (
+                "Cancelled".to_string(),
+                "The MLX process was stopped.".to_string(),
+                th.text_tertiary,
+            ),
+            RunPhase::Idle => (
+                "Ready".to_string(),
+                self.stage_message.clone(),
+                th.accent,
+            ),
         };
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(7.))
-            .px(px(12.))
-            .py(px(9.))
-            .rounded(px(11.))
-            .bg(rgb(BG_WELL))
-            .border_1()
-            .border_color(rgb(0x1B2430))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(rgb(match self.phase {
-                                RunPhase::Running => ACCENT,
-                                RunPhase::Cancelling => DANGER,
-                                RunPhase::Completed => SUCCESS,
-                                RunPhase::Failed => DANGER,
-                                _ => TEXT_FAINT,
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(title_color))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .px(px(7.))
-                            .py(px(2.))
-                            .rounded(px(5.))
-                            .bg(rgb(0x141C27))
-                            .border_1()
-                            .border_color(rgb(0x202B3A))
-                            .font_family("Menlo")
-                            .text_size(px(10.))
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(window_chip),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_size(px(10.5))
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(format!("Elapsed {}", format_clock(elapsed_secs))),
-                    )
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_size(px(10.5))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(eta_text),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(rgb(0x19222E))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded_full()
-                            .bg(rgb(fill_color))
-                            .w(relative(display_fraction)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(10.5))
-                            .text_color(rgb(TEXT_MUTED))
-                            .truncate()
-                            .child(caption),
-                    )
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(match self.phase {
-                                RunPhase::Completed => SUCCESS,
-                                RunPhase::Failed => DANGER,
-                                RunPhase::Running | RunPhase::Cancelling => ACCENT,
-                                _ => TEXT_FAINT,
-                            }))
-                            .child(format!("{pct}%")),
-                    ),
-            )
+        grouped_card(th).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(txt(
+                            status_line,
+                            13.,
+                            FontWeight::MEDIUM,
+                            th.text_primary,
+                        ))
+                        .child(mono_txt(
+                            format!("Elapsed {}", format_clock(elapsed_secs)),
+                            11.,
+                            FontWeight::NORMAL,
+                            th.text_secondary,
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(rgb(th.track_bg))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .bg(rgb(fill_color))
+                                .w(relative(fraction.max(if self.is_busy() { 0.015 } else { 0.0 }))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(rgb(th.text_secondary))
+                                .child(caption),
+                        )
+                        .child(mono_txt(
+                            format!("{pct}%"),
+                            11.,
+                            FontWeight::SEMIBOLD,
+                            th.text_secondary,
+                        )),
+                ),
+        )
     }
 
-    fn render_results_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // -- Results ----------------------------------------------------------
+
+    fn render_results_card(&self, th: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
         let written: Vec<(usize, &StemEntry)> = self
             .results
@@ -3754,98 +4256,90 @@ impl DeFormerApp {
             None => format!("{} stems received", written.len()),
         };
 
-        card()
-            .p(px(14.))
-            .gap(px(10.))
+        grouped_card(th)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(10.))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("Results"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(header_meta),
-                    )
+                    .px(px(16.))
+                    .py(px(12.))
+                    .child(txt(
+                        "Output Stems",
+                        13.,
+                        FontWeight::SEMIBOLD,
+                        th.text_primary,
+                    ))
+                    .child(txt(
+                        header_meta,
+                        11.,
+                        FontWeight::NORMAL,
+                        th.text_secondary,
+                    ))
                     .child(div().flex_1())
-                    .child(subtle_button(
-                        ("open-folder", 0),
-                        "Open Folder",
-                        !busy && self.done_summary.is_some(),
-                        cx.listener({
-                            let out_dir = out_dir.clone();
-                            move |this, _: &ClickEvent, _, _| {
-                                this.open_folder(&out_dir);
-                            }
-                        }),
-                    )),
+                    .when(self.done_summary.is_some(), |el| {
+                        el.child(secondary_button(
+                            ("open-folder", 0),
+                            "Open Folder",
+                            !busy,
+                            th,
+                            cx.listener({
+                                let out_dir = out_dir.clone();
+                                move |this, _: &ClickEvent, _, _| {
+                                    this.open_folder(&out_dir);
+                                }
+                            }),
+                        ))
+                    }),
             )
-            .child(divider())
-            .when(written.is_empty() && !skipped.is_empty(), |el| {
-                el.child(
-                    div()
-                        .py(px(4.))
-                        .text_size(px(11.5))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("All selected stems were silent and skipped."),
-                )
-            })
+            .child(hairline(th))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(written.into_iter().map(|(index, entry)| {
-                        self.render_stem_row(index, entry, cx)
-                    })),
+                div().p(px(10.)).when(written.is_empty() && !skipped.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .py(px(4.))
+                            .px(px(4.))
+                            .text_size(px(12.))
+                            .text_color(rgb(th.text_secondary))
+                            .child("All selected stems were silent and skipped."),
+                    )
+                })
+                .when(!written.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .bg(rgb(th.inset_bg))
+                            .border_1()
+                            .border_color(rgba(th.card_border))
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .children(written.into_iter().enumerate().map(
+                                |(row_idx, (index, entry))| {
+                                    self.render_stem_row(index, entry, row_idx > 0, th, cx)
+                                },
+                            )),
+                    )
+                }),
             )
             .when(!skipped.is_empty(), |el| {
                 let names: Vec<&str> = skipped.iter().map(|e| e.label.as_str()).collect();
                 el.child(
                     div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.))
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(9.))
-                        .bg(rgb(0x0D1218))
-                        .border_1()
-                        .border_color(rgb(0x1B2430))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(rgb(0x1A2330))
-                                .font_family("Menlo")
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .child(format!("{} skipped", skipped.len())),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(10.5))
-                                .text_color(rgb(TEXT_MUTED))
-                                .child(format!(
-                                    "Silent below −55 dBFS RMS: {}",
-                                    names.join(", ")
-                                )),
-                        ),
+                        .px(px(16.))
+                        .pb(px(12.))
+                        .pt(px(2.))
+                        .text_size(px(11.))
+                        .text_color(rgb(th.text_tertiary))
+                        .child(format!(
+                            "{} silent {} skipped below {:.0} dBFS: {}",
+                            skipped.len(),
+                            if skipped.len() == 1 { "stem" } else { "stems" },
+                            self.silence_db,
+                            names.join(", ")
+                        )),
                 )
             })
     }
@@ -3854,6 +4348,8 @@ impl DeFormerApp {
         &self,
         index: usize,
         entry: &StemEntry,
+        show_top_border: bool,
+        th: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let playing = entry
@@ -3881,40 +4377,30 @@ impl DeFormerApp {
             .flex_row()
             .items_center()
             .gap(px(12.))
-            .py(px(8.))
+            .px(px(12.))
+            .py(px(9.))
+            .when(show_top_border, |el| {
+                el.border_t_1().border_color(rgba(th.divider))
+            })
             .child(
                 div()
-                    .w(px(3.))
-                    .h(px(28.))
-                    .rounded_full()
-                    .bg(rgb(entry.color)),
-            )
-            .child(
-                div()
-                    .w(px(118.))
+                    .w(px(120.))
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(1.))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(entry.label.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .font_family("Menlo")
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(format!("{}.{}", entry.name, ext.to_ascii_lowercase())),
-                    ),
+                    .child(txt(entry.label.clone(), 13., FontWeight::MEDIUM, th.text_primary))
+                    .child(txt(
+                        format!("{}.{}", entry.name, ext.to_ascii_lowercase()),
+                        11.,
+                        FontWeight::NORMAL,
+                        th.text_secondary,
+                    )),
             )
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(120.))
                     .flex()
                     .flex_col()
                     .gap(px(5.))
@@ -3925,33 +4411,31 @@ impl DeFormerApp {
                             .items_center()
                             .justify_between()
                             .gap(px(8.))
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_size(px(10.))
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .child(format!("RMS {rms_text}")),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_size(px(10.))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(format!("Peak {peak_text}")),
-                            ),
+                            .child(mono_txt(
+                                rms_text,
+                                11.,
+                                FontWeight::NORMAL,
+                                th.text_secondary,
+                            ))
+                            .child(mono_txt(
+                                format!("Peak {peak_text}"),
+                                10.,
+                                FontWeight::NORMAL,
+                                th.text_tertiary,
+                            )),
                     )
                     .child(
                         div()
                             .w_full()
                             .h(px(4.))
                             .rounded_full()
-                            .bg(rgb(0x1A222D))
+                            .bg(rgb(th.track_bg))
                             .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
                                     .rounded_full()
-                                    .bg(rgb(entry.color))
+                                    .bg(rgb(th.accent))
                                     .w(relative(fraction)),
                             ),
                     ),
@@ -3963,16 +4447,17 @@ impl DeFormerApp {
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap(px(5.))
-                    .h(px(30.))
-                    .px(px(13.))
-                    .rounded_full()
+                    .h(px(26.))
+                    .px(px(11.))
+                    .rounded(px(6.))
                     .border_1()
                     .when(playing, |el| {
-                        el.bg(rgb(TEAL_BG)).border_color(rgb(TEAL_BORDER))
+                        el.bg(rgba(th.accent_tint))
+                            .border_color(rgba(th.accent_border))
                     })
                     .when(!playing, |el| {
-                        el.bg(rgb(BG_BUTTON)).border_color(rgb(BORDER_STRONG))
+                        el.bg(rgb(th.button_bg))
+                            .border_color(rgba(th.button_border))
                     })
                     .when(can_play, |el| {
                         el.cursor_pointer().on_click(cx.listener(
@@ -3982,24 +4467,18 @@ impl DeFormerApp {
                             },
                         ))
                     })
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded(px(1.5))
-                            .bg(rgb(if playing { TEAL } else { TEXT_SECONDARY })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if playing { TEAL } else { TEXT_PRIMARY }))
-                            .child(if playing { "Stop" } else { "Play" }),
-                    ),
+                    .child(txt(
+                        if playing { "Stop" } else { "Play" },
+                        12.,
+                        FontWeight::MEDIUM,
+                        if playing { th.accent } else { th.text_primary },
+                    )),
             )
-            .child(subtle_button(
+            .child(secondary_button(
                 ("reveal", index),
                 "Reveal",
                 path_for_reveal.is_some(),
+                th,
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(path) = &path_for_reveal {
                         this.reveal_path(path);
@@ -4009,47 +4488,190 @@ impl DeFormerApp {
             ))
     }
 
-    fn render_footer(&self) -> impl IntoElement {
-        let (engine_text, engine_color) = match &self.root_path {
-            Some(root) => (format!("Engine root: {}", pretty_path(root)), TEXT_FAINT),
-            None => (
-                "Engine root not found — set DEFORMER_STEMS_ROOT to your deformer-stems checkout."
-                    .to_string(),
-                DANGER,
-            ),
+    // -- Footer action bar ------------------------------------------------
+
+    fn render_footer(&self, th: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.is_busy();
+        let locked = self.is_locked();
+        let any_stems = !self.selected_stems_for(self.model).is_empty();
+        let can_separate = !locked
+            && self.input_path.is_some()
+            && any_stems
+            && self.root_path.is_some()
+            && self.uv_path.is_some();
+        let cancelling = self.phase == RunPhase::Cancelling;
+
+        let status_left = match self.phase {
+            RunPhase::Running | RunPhase::Cancelling => {
+                let secs = self
+                    .start_instant
+                    .map(|i| i.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                format!(
+                    "{} · Elapsed {}",
+                    stage_title(&self.stage, self.phase),
+                    format_clock(secs)
+                )
+            }
+            RunPhase::Completed => self
+                .done_summary
+                .as_ref()
+                .map(|s| format!("Finished in {:.1}s", s.elapsed_s))
+                .unwrap_or_else(|| "Finished".to_string()),
+            RunPhase::Failed => "Separation failed".to_string(),
+            RunPhase::Cancelled => "Cancelled".to_string(),
+            RunPhase::Idle => {
+                if self.is_model_cached(self.model) {
+                    format!("{} ready", self.model.download_label())
+                } else {
+                    format!("{} not downloaded", self.model.download_label())
+                }
+            }
         };
+
+        let pending_prompt = self.pending_download_model.map(|pending| {
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(8.))
+                .bg(rgb(th.card_bg))
+                .border_1()
+                .border_color(rgba(th.card_border))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(th.text_primary))
+                        .child(format!(
+                            "{} ({}) is not downloaded yet. Download and separate?",
+                            pending.download_label(),
+                            pending.download_size_label()
+                        )),
+                )
+                .child(secondary_button(
+                    ("pending-cancel", 0),
+                    "Cancel",
+                    !busy && !self.download_active,
+                    th,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.cancel_pending_download(cx);
+                    }),
+                ))
+                .child(primary_button(
+                    ("pending-download", 1),
+                    "Download & Separate",
+                    !busy && !self.download_active,
+                    th,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.confirm_download_and_separate(cx);
+                    }),
+                ))
+                .into_any_element()
+        });
+
+        let error_banner = self.error_message.clone().map(|message| {
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(rgba(th.danger_tint))
+                .border_1()
+                .border_color(rgba(th.danger_border))
+                .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(th.danger)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(rgb(th.danger))
+                        .child(message),
+                )
+                .into_any_element()
+        });
+
         div()
             .w_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(4.))
-            .pt(px(4.))
+            .flex_shrink_0()
+            .bg(rgb(th.canvas_bg))
+            .border_t_1()
+            .border_color(rgba(th.divider))
             .child(
                 div()
-                    .text_size(px(10.))
-                    .text_color(rgb(TEXT_FAINT))
-                    .child(format!(
-                        "DeFormer Studio v{APP_VERSION} · Audio is processed locally with Apple MLX fp16 · nothing is uploaded"
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(9.5))
-                    .font_family("Menlo")
-                    .text_color(rgb(engine_color))
-                    .truncate()
-                    .child(engine_text),
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(24.))
+                    .py(px(12.))
+                    .when_some(pending_prompt, |el, prompt| el.child(prompt))
+                    .when_some(error_banner, |el, banner| el.child(banner))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(txt(
+                                status_left,
+                                12.,
+                                FontWeight::NORMAL,
+                                th.text_secondary,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .when(busy, |el| {
+                                        el.child(destructive_button(
+                                            ("cancel-button", 0),
+                                            if cancelling { "Force Stop" } else { "Cancel" },
+                                            true,
+                                            th,
+                                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.cancel_run(cx);
+                                            }),
+                                        ))
+                                    })
+                                    .when(!busy, |el| {
+                                        el.child(primary_button(
+                                            ("separate-button", 0),
+                                            "Separate",
+                                            can_separate,
+                                            th,
+                                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.start_run(cx);
+                                            }),
+                                        ))
+                                    }),
+                            ),
+                    ),
             )
     }
 }
 
-/// A small contextual hint under the input card when the output location is custom.
-fn parent_hint(input: &Path) -> Option<String> {
-    let stem = input.file_stem()?.to_string_lossy().into_owned();
-    Some(format!(
-        "Default naming: <input folder>/{stem} - deformer stems/ — choose any folder to override."
-    ))
+fn section_header(label: &'static str, th: &Theme) -> Div {
+    div()
+        .px(px(10.))
+        .pt(px(12.))
+        .pb(px(6.))
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(th.text_tertiary))
+        .child(label)
 }
 
 // ---------------------------------------------------------------------------
@@ -4058,7 +4680,7 @@ fn parent_hint(input: &Path) -> Option<String> {
 
 fn main() {
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(760.), px(680.)), cx);
+        let bounds = Bounds::centered(None, size(px(860.), px(640.)), cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -4069,16 +4691,18 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(640.), px(520.))),
+                window_min_size: Some(size(px(760.), px(560.))),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some(SharedString::from("DeFormer Studio")),
-                    ..Default::default()
+                    title: Some(SharedString::from("StemLab")),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(18.), px(19.))),
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| DeFormerApp::new(window, cx)),
+            |window, cx| cx.new(|cx| StemLabApp::new(window, cx)),
         )
-        .expect("failed to open DeFormer Studio window");
+        .expect("failed to open StemLab window");
         cx.activate(true);
     });
 }
+

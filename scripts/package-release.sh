@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build DeFormer.app and package public release artifacts (.zip + .dmg + SHA256SUMS).
+# Build StemLab.app and package public release artifacts (.zip + .dmg + SHA256SUMS).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.0"
+VERSION="0.2.0"
 DIST_DIR="$ROOT/dist"
-APP_BUNDLE="$DIST_DIR/DeFormer.app"
+APP_BUNDLE="$DIST_DIR/StemLab.app"
 
 "$ROOT/scripts/build-app.sh"
 
@@ -17,28 +17,28 @@ fi
 ARCH="$(uname -m)"
 [ "$ARCH" = "arm64" ] || echo "[package-release] warning: building on $ARCH (expected arm64)" >&2
 
-ZIP_NAME="DeFormer-Studio-v${VERSION}-macos-${ARCH}.zip"
-DMG_NAME="DeFormer-Studio-v${VERSION}-macos-${ARCH}.dmg"
+ZIP_NAME="StemLab-v${VERSION}-macos-${ARCH}.zip"
+DMG_NAME="StemLab-v${VERSION}-macos-${ARCH}.dmg"
 ZIP_PATH="$DIST_DIR/$ZIP_NAME"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 SUMS_PATH="$DIST_DIR/SHA256SUMS.txt"
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/deformer-release.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stemlab-release.XXXXXX")"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
 
 echo "[package-release] Creating $ZIP_NAME..."
 rm -f "$ZIP_PATH"
-(cd "$DIST_DIR" && ditto -c -k --sequesterRsrc --keepParent "DeFormer.app" "$ZIP_PATH")
+(cd "$DIST_DIR" && ditto -c -k --sequesterRsrc --keepParent "StemLab.app" "$ZIP_PATH")
 
 echo "[package-release] Creating $DMG_NAME..."
 DMG_STAGE="$TMP_DIR/dmg"
 mkdir -p "$DMG_STAGE"
-ditto "$APP_BUNDLE" "$DMG_STAGE/DeFormer.app"
+ditto "$APP_BUNDLE" "$DMG_STAGE/StemLab.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 rm -f "$DMG_PATH"
 hdiutil create \
-  -volname "DeFormer Studio v${VERSION}" \
+  -volname "StemLab v${VERSION}" \
   -srcfolder "$DMG_STAGE" \
   -ov \
   -format UDZO \
