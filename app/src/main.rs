@@ -2864,16 +2864,7 @@ impl StemLabApp {
                                 FontWeight::NORMAL,
                                 th.text_secondary,
                             )),
-                    )
-                    .child(secondary_button(
-                        ("about-close", 0),
-                        "Close",
-                        true,
-                        th,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.close_modal(cx);
-                        }),
-                    )),
+                    ),
             )
             .child(hairline(th))
             .child(
