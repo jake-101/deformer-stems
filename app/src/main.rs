@@ -9,10 +9,11 @@ use backend::{
     OverlapPreset, RunningBackend, SeparateOptions, StemSpec,
 };
 use gpui::{
-    div, point, prelude::*, px, relative, rgb, rgba, size, AnyElement, App, Application, Bounds,
-    ClickEvent, Context, Div, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, ParentElement,
-    PathPromptOptions, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, WindowAppearance, WindowBounds, WindowOptions,
+    div, img, point, prelude::*, px, relative, rgb, rgba, size, AnyElement, App, Application,
+    Bounds, ClickEvent, Context, Div, ExternalPaths, FocusHandle, FontWeight, Image, ImageFormat,
+    KeyDownEvent, ParentElement, PathPromptOptions, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowAppearance, WindowBounds,
+    WindowOptions,
 };
 use preferences::{
     bundled_venv_path, cached_model_count, clear_directory, current_home, dir_size_bytes,
@@ -26,7 +27,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const APP_ICON_256: &[u8] = include_bytes!("../assets/AppIcon-256.png");
 
 // ---------------------------------------------------------------------------
 // HIG palette (Apple macOS Light & Dark semantic colors)
@@ -67,6 +71,7 @@ struct Theme {
     backdrop: u32,
     sheet_bg: u32,
     sheet_border: u32,
+    scrollbar_thumb: u32,
 }
 
 impl Theme {
@@ -102,6 +107,7 @@ impl Theme {
             backdrop: 0x00000040,
             sheet_bg: 0xFFFFFF,
             sheet_border: 0x0000001F,
+            scrollbar_thumb: 0x0000004D,
         }
     }
 
@@ -137,6 +143,7 @@ impl Theme {
             backdrop: 0x00000073,
             sheet_bg: 0x2C2C2E,
             sheet_border: 0xFFFFFF1F,
+            scrollbar_thumb: 0xFFFFFF59,
         }
     }
 
@@ -213,6 +220,12 @@ enum Modal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    ModelsCache,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RepoField {
     Fission,
     Deformer,
@@ -282,8 +295,10 @@ struct StemLabApp {
     cache_bytes: u64,
     cached_models: [bool; 5],
     editing_repo: Option<RepoField>,
+    settings_tab: SettingsTab,
     os_appearance: WindowAppearance,
     focus_handle: FocusHandle,
+    app_icon: Arc<Image>,
     project_env: Option<PathBuf>,
 
     download_active: bool,
@@ -312,6 +327,9 @@ struct StemLabApp {
     path_env: String,
     processes: Rc<RefCell<Processes>>,
     scroll_handle: ScrollHandle,
+    settings_scroll: ScrollHandle,
+    last_main_scroll: (f32, f32),
+    last_settings_scroll: (f32, f32),
 
     _poll_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -372,6 +390,10 @@ impl StemLabApp {
             window.focus(&focus_handle);
         }
         let os_appearance = window.appearance();
+        let app_icon = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            APP_ICON_256.to_vec(),
+        ));
 
         let processes = Rc::new(RefCell::new(Processes::default()));
         let quit_registry = processes.clone();
@@ -436,8 +458,10 @@ impl StemLabApp {
             cache_bytes,
             cached_models,
             editing_repo: None,
+            settings_tab: SettingsTab::General,
             os_appearance,
             focus_handle,
+            app_icon,
             project_env,
             download_active: false,
             download_state: None,
@@ -464,6 +488,9 @@ impl StemLabApp {
             path_env,
             processes,
             scroll_handle: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            last_main_scroll: (0.0, 0.0),
+            last_settings_scroll: (0.0, 0.0),
             _poll_task: poll_task,
             _subscriptions: vec![quit_sub, appearance_sub],
         }
@@ -665,7 +692,27 @@ impl StemLabApp {
             changed = true;
         }
 
+        if Self::scroll_metrics_changed(&self.scroll_handle, &mut self.last_main_scroll) {
+            changed = true;
+        }
+        if self.modal == Modal::Settings
+            && Self::scroll_metrics_changed(&self.settings_scroll, &mut self.last_settings_scroll)
+        {
+            changed = true;
+        }
+
         changed
+    }
+
+    fn scroll_metrics_changed(handle: &ScrollHandle, last: &mut (f32, f32)) -> bool {
+        let y: f32 = handle.offset().y.into();
+        let max: f32 = handle.max_offset().height.into();
+        if (y - last.0).abs() > 0.05 || (max - last.1).abs() > 0.05 {
+            *last = (y, max);
+            true
+        } else {
+            false
+        }
     }
 
     fn apply_event(&mut self, event: BackendEvent) -> bool {
@@ -1341,6 +1388,9 @@ impl StemLabApp {
         self.draft = self.prefs.clone();
         self.prefs_error = None;
         self.editing_repo = None;
+        self.settings_tab = SettingsTab::General;
+        self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        self.last_settings_scroll = (0.0, 0.0);
         self.refresh_cache_info();
         self.modal = Modal::Settings;
         window.focus(&self.focus_handle);
@@ -1570,6 +1620,49 @@ fn grouped_card(th: &Theme) -> Div {
         .border_color(rgba(th.card_border))
         .rounded(px(10.))
         .overflow_hidden()
+}
+
+fn scroll_thumb_metrics(handle: &ScrollHandle) -> Option<(f32, f32, f32)> {
+    let viewport: f32 = handle.bounds().size.height.into();
+    let max_scroll: f32 = handle.max_offset().height.into();
+    if viewport <= 1.0 || max_scroll <= 0.5 {
+        return None;
+    }
+    let offset_y: f32 = handle.offset().y.into();
+    let offset = (-offset_y).clamp(0.0, max_scroll);
+    let content = viewport + max_scroll;
+    let track_h = (viewport - 8.0).max(0.0);
+    if track_h <= 1.0 {
+        return None;
+    }
+    let min_thumb = 36.0_f32.min(track_h);
+    let thumb_h = (track_h * (viewport / content)).clamp(min_thumb, track_h);
+    let max_top = (track_h - thumb_h).max(0.0);
+    let top = 4.0 + (offset / max_scroll) * max_top;
+    Some((top, thumb_h, viewport))
+}
+
+fn render_scrollbar(handle: &ScrollHandle, th: &Theme) -> Option<AnyElement> {
+    let (top, thumb_h, viewport) = scroll_thumb_metrics(handle)?;
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .right(px(1.))
+            .w(px(8.))
+            .h(px(viewport))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(top))
+                    .right(px(1.))
+                    .w(px(5.))
+                    .h(px(thumb_h))
+                    .rounded_full()
+                    .bg(rgba(th.scrollbar_thumb)),
+            )
+            .into_any_element(),
+    )
 }
 
 fn segment_track(th: &Theme) -> Div {
@@ -1877,26 +1970,6 @@ fn waveform_mark(width: f32, height: f32, color: u32) -> Div {
         }))
 }
 
-fn logo_tile(size_px: f32, th: &Theme) -> Div {
-    div()
-        .size(px(size_px))
-        .rounded(px(size_px * 0.24))
-        .bg(rgba(th.accent_tint))
-        .border_1()
-        .border_color(rgba(th.accent_border))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(waveform_mark(size_px * 0.54, size_px * 0.44, th.accent))
-}
-
-fn preferences_file_path() -> PathBuf {
-    match current_home() {
-        Some(home) => preferences::preferences_path(&home),
-        None => PathBuf::from("preferences.json"),
-    }
-}
-
 fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~" {
         return current_home().unwrap_or_else(|| PathBuf::from(raw));
@@ -2004,37 +2077,49 @@ impl Render for StemLabApp {
                             .child(self.render_workspace_header(&th, cx))
                             .child(
                                 div()
-                                    .id("content-scroll")
+                                    .relative()
                                     .flex_1()
                                     .min_h_0()
                                     .w_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll_handle)
                                     .child(
                                         div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(18.))
-                                            .px(px(24.))
-                                            .pt(px(4.))
-                                            .pb(px(24.))
-                                            .child(self.render_io_card(&th, cx))
-                                            .child(self.render_options_card(&th, cx))
-                                            .when(
-                                                self.download_active
-                                                    && self.modal != Modal::FirstRunSetup,
-                                                |el| el.child(self.render_download_card(&th)),
-                                            )
-                                            .when(self.phase != RunPhase::Idle, |el| {
-                                                el.child(self.render_progress_card(&th))
-                                            })
-                                            .when(
-                                                !self.results.is_empty()
-                                                    || self.done_summary.is_some(),
-                                                |el| el.child(self.render_results_card(&th, cx)),
+                                            .id("content-scroll")
+                                            .size_full()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.scroll_handle)
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(18.))
+                                                    .px(px(24.))
+                                                    .pt(px(4.))
+                                                    .pb(px(24.))
+                                                    .child(self.render_io_card(&th, cx))
+                                                    .child(self.render_options_card(&th, cx))
+                                                    .when(
+                                                        self.download_active
+                                                            && self.modal != Modal::FirstRunSetup,
+                                                        |el| el.child(self.render_download_card(&th)),
+                                                    )
+                                                    .when(self.phase != RunPhase::Idle, |el| {
+                                                        el.child(self.render_progress_card(&th))
+                                                    })
+                                                    .when(
+                                                        !self.results.is_empty()
+                                                            || self.done_summary.is_some(),
+                                                        |el| {
+                                                            el.child(
+                                                                self.render_results_card(&th, cx),
+                                                            )
+                                                        },
+                                                    ),
                                             ),
-                                    ),
+                                    )
+                                    .when_some(render_scrollbar(&self.scroll_handle, &th), |el, bar| {
+                                        el.child(bar)
+                                    }),
                             )
                             .child(self.render_footer(&th, cx)),
                     ),
@@ -2617,7 +2702,11 @@ impl StemLabApp {
                     .px(px(22.))
                     .pt(px(20.))
                     .pb(px(8.))
-                    .child(logo_tile(42., th))
+                    .child(
+                        img(self.app_icon.clone())
+                            .size(px(56.))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2757,7 +2846,11 @@ impl StemLabApp {
                     .gap(px(12.))
                     .px(px(22.))
                     .py(px(18.))
-                    .child(logo_tile(44., th))
+                    .child(
+                        img(self.app_icon.clone())
+                            .size(px(64.))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2925,6 +3018,32 @@ impl StemLabApp {
 
     fn render_settings_sheet(&self, th: &Theme, cx: &mut Context<Self>) -> Div {
         let draft = &self.draft;
+
+        let tabs_control = segment_track(th).children(
+            [
+                (SettingsTab::General, "General"),
+                (SettingsTab::ModelsCache, "Models & Cache"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (tab, label))| {
+                let active = self.settings_tab == tab;
+                segment_button(
+                    ("pref-tab", idx),
+                    label,
+                    active,
+                    true,
+                    th,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.settings_tab = tab;
+                        this.editing_repo = None;
+                        this.settings_scroll.set_offset(point(px(0.), px(0.)));
+                        this.last_settings_scroll = (0.0, 0.0);
+                        cx.notify();
+                    }),
+                )
+            }),
+        );
 
         let appearance_control = segment_track(th).children(
             AppearancePref::ALL
@@ -3122,9 +3241,14 @@ impl StemLabApp {
                 RepoField::Fission => ("pref-hf-reset", 0usize),
                 RepoField::Deformer => ("pref-hf-reset", 1usize),
             };
+            let hint_text: SharedString = if editing {
+                "Type to edit · Press Return to finish".into()
+            } else {
+                hint.into()
+            };
             form_block(
                 label,
-                Some(hint.into()),
+                Some(hint_text),
                 div()
                     .flex()
                     .flex_row()
@@ -3188,7 +3312,7 @@ impl StemLabApp {
             .as_deref()
             .map(cached_model_count)
             .unwrap_or(0);
-        let cache_hint = self
+        let cache_path_label = self
             .cache_path
             .as_deref()
             .map(pretty_path)
@@ -3234,73 +3358,24 @@ impl StemLabApp {
                     )),
             );
 
-        let mut panel = div()
-            .w(px(656.))
-            .max_h(px(596.))
+        let mut body_content = div()
+            .flex_shrink_0()
+            .px(px(22.))
+            .py(px(14.))
             .flex()
             .flex_col()
-            .bg(rgb(th.sheet_bg))
-            .border_1()
-            .border_color(rgba(th.sheet_border))
-            .rounded(px(12.))
-            .shadow_xl()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(22.))
-                    .pt(px(18.))
-                    .pb(px(12.))
+            .gap(px(14.));
+
+        match self.settings_tab {
+            SettingsTab::General => {
+                body_content = body_content
                     .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(txt("Settings", 18., FontWeight::SEMIBOLD, th.text_primary))
-                            .child(txt(
-                                format!(
-                                    "Persisted in {}",
-                                    pretty_path(&preferences_file_path())
-                                ),
-                                11.,
-                                FontWeight::NORMAL,
-                                th.text_secondary,
-                            )),
-                    )
-                    .child(secondary_button(
-                        ("pref-close", 0),
-                        "Close",
-                        true,
-                        th,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.close_modal(cx);
-                        }),
-                    )),
-            )
-            .child(hairline(th))
-            .child(
-                div()
-                    .id("settings-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(22.))
-                    .py(px(14.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        grouped_card(th)
-                            .child(form_row(
-                                "Appearance",
-                                Some("Follow macOS or force Light / Dark".into()),
-                                appearance_control,
-                                th,
-                            )),
+                        grouped_card(th).child(form_row(
+                            "Appearance",
+                            Some("Follow macOS or force Light / Dark".into()),
+                            appearance_control,
+                            th,
+                        )),
                     )
                     .child(
                         grouped_card(th)
@@ -3345,12 +3420,15 @@ impl StemLabApp {
                                 silence_control,
                                 th,
                             )),
-                    )
+                    );
+            }
+            SettingsTab::ModelsCache => {
+                body_content = body_content
                     .child(
                         grouped_card(th)
                             .child(repo_row(
                                 "Stem Fission MLX Repo",
-                                "Passed via --stem-fission-hf-repo / STEM_FISSION_MLX_HF_REPO · click field to edit",
+                                "Hugging Face repo for Stem Fission MLX weights",
                                 RepoField::Fission,
                                 draft.fission_hf_repo.clone(),
                                 DEFAULT_FISSION_MLX_HF_REPO,
@@ -3359,7 +3437,7 @@ impl StemLabApp {
                             .child(hairline(th))
                             .child(repo_row(
                                 "DeFormer MLX Repo",
-                                "Passed via --mlx-hf-repo / DEFORMER_MLX_HF_REPO · click field to edit",
+                                "Hugging Face repo for DeFormer MLX weights",
                                 RepoField::Deformer,
                                 draft.mlx_hf_repo.clone(),
                                 DEFAULT_MLX_HF_REPO,
@@ -3369,11 +3447,55 @@ impl StemLabApp {
                     .child(
                         grouped_card(th).child(form_block(
                             "Model Cache",
-                            Some(cache_hint.into()),
+                            Some(format!("Stored in {cache_path_label}").into()),
                             cache_control,
                             th,
                         )),
-                    ),
+                    );
+            }
+        }
+
+        let mut panel = div()
+            .w(px(656.))
+            .max_h(px(596.))
+            .flex()
+            .flex_col()
+            .bg(rgb(th.sheet_bg))
+            .border_1()
+            .border_color(rgba(th.sheet_border))
+            .rounded(px(12.))
+            .shadow_xl()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(22.))
+                    .pt(px(16.))
+                    .pb(px(12.))
+                    .child(txt("Settings", 18., FontWeight::SEMIBOLD, th.text_primary))
+                    .child(tabs_control),
+            )
+            .child(hairline(th))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings_scroll)
+                            .child(body_content),
+                    )
+                    .when_some(render_scrollbar(&self.settings_scroll, th), |el, bar| {
+                        el.child(bar)
+                    }),
             );
 
         if let Some(err) = &self.prefs_error {
@@ -3406,7 +3528,7 @@ impl StemLabApp {
                         .flex_1()
                         .text_size(px(11.))
                         .text_color(rgb(th.text_tertiary))
-                        .child("Saving applies these defaults immediately and keeps them across restarts."),
+                        .child("Saving applies these defaults immediately."),
                 )
                 .child(secondary_button(
                     ("pref-cancel", 0),
@@ -3419,7 +3541,7 @@ impl StemLabApp {
                 ))
                 .child(primary_button(
                     ("pref-save", 1),
-                    "Save Preferences",
+                    "Save",
                     true,
                     th,
                     cx.listener(|this, _: &ClickEvent, _, cx| {
