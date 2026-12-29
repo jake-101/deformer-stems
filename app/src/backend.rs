@@ -349,6 +349,7 @@ pub struct SeparateOptions {
     pub overlap: OverlapPreset,
     pub format: OutputFormat,
     pub stems: Vec<String>,
+    pub save_ir: bool,
     pub skip_silent: bool,
     pub silence_db: f64,
     pub fission_hf_repo: Option<String>,
@@ -406,6 +407,9 @@ pub fn build_cli_args(opts: &SeparateOptions, project_root: &Path) -> Vec<String
         args.push(opts.quality.cli_value().into());
         args.push("--format".into());
         args.push(opts.format.cli_value().into());
+        if opts.model == ModelId::FissionDereverb && opts.save_ir {
+            args.push("--save-ir".into());
+        }
         if let Some(csv) = fission_subset_csv(opts.model, &opts.stems) {
             args.push("--stems".into());
             args.push(csv);
@@ -1092,6 +1096,7 @@ mod tests {
                 .iter()
                 .map(|s| s.cli_name.to_string())
                 .collect(),
+            save_ir: false,
             skip_silent: true,
             silence_db: SILENCE_DB,
             fission_hf_repo: Some("jasperketon3/stem-fission-mlx".into()),
@@ -1108,6 +1113,7 @@ mod tests {
             overlap: OverlapPreset::Fast,
             format: OutputFormat::Wav,
             stems: vec!["drums".into(), "bass".into(), "vocals".into(), "keys".into()],
+            save_ir: false,
             skip_silent: true,
             silence_db: SILENCE_DB,
             fission_hf_repo: Some("jasperketon3/stem-fission-mlx".into()),
@@ -1291,6 +1297,40 @@ mod tests {
         let args = build_cli_args(&custom, Path::new("/repo"));
         assert!(args.windows(2).any(|w| w == ["--stems", "vocals"]));
         assert!(args.windows(2).any(|w| w == ["--quality", "high"]));
+    }
+
+    #[test]
+    fn cli_args_save_ir_only_for_dereverb_when_enabled() {
+        let mut dereverb = fission_options(ModelId::FissionDereverb);
+        assert!(!build_cli_args(&dereverb, Path::new("/repo")).iter().any(|a| a == "--save-ir"));
+        dereverb.save_ir = true;
+        let with_flag = build_cli_args(&dereverb, Path::new("/repo"));
+        assert_eq!(
+            with_flag.iter().filter(|a| a.as_str() == "--save-ir").count(),
+            1
+        );
+        assert!(with_flag
+            .windows(2)
+            .any(|w| w == ["--model", "fission-dereverb"]));
+
+        for model in [
+            ModelId::FissionSmall,
+            ModelId::FissionLarge,
+            ModelId::DeformerS,
+            ModelId::DeformerM,
+        ] {
+            let mut opts = if model.is_fission() {
+                fission_options(model)
+            } else {
+                deformer_options(model)
+            };
+            opts.save_ir = true;
+            let args = build_cli_args(&opts, Path::new("/repo"));
+            assert!(
+                !args.iter().any(|a| a == "--save-ir"),
+                "{model:?} must not receive --save-ir"
+            );
+        }
     }
 
     #[test]

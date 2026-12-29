@@ -268,6 +268,7 @@ struct StemLabApp {
     overlap: OverlapPreset,
     format: OutputFormat,
     skip_silent: bool,
+    save_ir: bool,
     silence_db: f64,
     fission_hf_repo: String,
     mlx_hf_repo: String,
@@ -423,6 +424,7 @@ impl StemLabApp {
             overlap: prefs.overlap_preset(),
             format: prefs.format_preset(),
             skip_silent: prefs.auto_skip_silent,
+            save_ir: false,
             silence_db: prefs.silence_db,
             fission_hf_repo: prefs.fission_hf_repo.clone(),
             mlx_hf_repo: prefs.mlx_hf_repo.clone(),
@@ -731,9 +733,13 @@ impl StemLabApp {
                 peak_db,
                 skipped,
             } => {
-                let label = match stem_spec(&name) {
-                    Some(spec) => spec.label.to_string(),
-                    None => name.clone(),
+                let label = if name == "ir" {
+                    "IR".to_string()
+                } else {
+                    match stem_spec(&name) {
+                        Some(spec) => spec.label.to_string(),
+                        None => name.clone(),
+                    }
                 };
                 self.results.push(StemEntry {
                     name,
@@ -1076,6 +1082,7 @@ impl StemLabApp {
             overlap: self.overlap,
             format: self.format,
             stems,
+            save_ir: self.save_ir,
             skip_silent: self.skip_silent,
             silence_db: self.silence_db,
             fission_hf_repo: Some(self.fission_hf_repo.clone()),
@@ -3702,6 +3709,25 @@ impl StemLabApp {
                 ))
                 .child(hairline(th))
                 .child(self.render_stems_block(th, cx, locked))
+                .when(model == ModelId::FissionDereverb, |el| {
+                    el.child(hairline(th)).child(form_row(
+                        "Save Convolution IR",
+                        Some("Extract deconvolved ir.wav for DAW convolution reverb".into()),
+                        toggle_switch(
+                            ("save-ir", 0),
+                            self.save_ir,
+                            !locked,
+                            th,
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if !this.is_locked() {
+                                    this.save_ir = !this.save_ir;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                        th,
+                    ))
+                })
                 .child(hairline(th))
                 .child(form_row(
                     "Skip silent stems",
